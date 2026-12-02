@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VK Video Live - Lag Monitor, Soft Reload & Max Quality
 // @namespace    https://tampermonkey.net/
-// @version      5.5
+// @version      5.6
 // @description  Встраивает индикатор лага в шапку чата (клик = мягкий ресинк к лайву), держит плеер на максимальном качестве и в fullscreen/при бездействии курсора ведёт себя как остальные элементы плеера на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
@@ -100,7 +100,7 @@
     }
     if (!player || !player.info) return null;
     const actions = el.store.actions && el.store.actions.internal;
-    return { el, info: player.info, actions };
+    return { el, info: player.info, actions, desiredState: player.desiredState };
   }
 
   function enforceMaxQuality(api) {
@@ -110,11 +110,29 @@
       const maxTrack = tracks.reduce((a, b) => (b.size.height > a.size.height ? b : a));
       const current = api.info.currentQuality$.getValue();
       const isAuto = api.info.isAutoQualityEnabled$.getValue();
-      if ((isAuto || current !== maxTrack.quality) && api.actions && api.actions.setQuality) {
+      if (!isAuto && current === maxTrack.quality) return;
+
+      // VK убрали из плеера экшен setQuality - теперь качество и авто-переключение
+      // это отдельные стейт-машины (desiredState.videoTrack / .autoVideoTrackSwitching),
+      // каждая со своим setState(). Авто обязательно выключать явно - иначе ABR
+      // почти сразу перезапишет наш выбор обратно.
+      const desired = api.desiredState;
+      if (
+        desired &&
+        desired.autoVideoTrackSwitching && typeof desired.autoVideoTrackSwitching.setState === 'function' &&
+        desired.videoTrack && typeof desired.videoTrack.setState === 'function'
+      ) {
+        desired.autoVideoTrackSwitching.setState(false);
+        desired.videoTrack.setState(maxTrack);
+        return;
+      }
+
+      // Фоллбэк на старый API (вдруг сайт откатит обновление)
+      if (api.actions && typeof api.actions.setQuality === 'function') {
         api.actions.setQuality(maxTrack.quality, false);
       }
     } catch (e) {
-      // API плеера изменилось / недоступно - просто пропускаем эту итерацию
+      // API плеера снова изменилось / недоступно - просто пропускаем эту итерацию
     }
   }
 
