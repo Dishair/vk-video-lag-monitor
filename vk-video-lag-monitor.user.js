@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VK Video Live - Lag Monitor, Soft Reload & Max Quality
 // @namespace    https://tampermonkey.net/
-// @version      5.6
-// @description  Встраивает индикатор лага в шапку чата (клик = мягкий ресинк к лайву), держит плеер на максимальном качестве и в fullscreen/при бездействии курсора ведёт себя как остальные элементы плеера на live.vkvideo.ru
+// @version      5.7
+// @description  Встраивает индикатор лага в шапку чата (клик = мягкий ресинк к лайву), один раз за посещение ставит максимальное качество (не мешая ручному понижению) и в fullscreen/при бездействии курсора ведёт себя как остальные элементы плеера на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -103,36 +103,42 @@
     return { el, info: player.info, actions, desiredState: player.desiredState };
   }
 
+  // Качество форсируем на максимум только один раз за посещение страницы - дальше
+  // не мешаем, если пользователь сам вручную переключил его в настройках плеера.
+  // При перезагрузке страницы (или смене канала, если плеер пересоздаётся) флаг
+  // сбрасывается сам, т.к. идентичность api.el меняется.
+  let qualityEnforcedForEl = null;
+
   function enforceMaxQuality(api) {
+    if (qualityEnforcedForEl === api.el) return;
     try {
       const tracks = api.info.availableVideoTracks$.getValue();
-      if (!tracks || !tracks.length) return;
+      if (!tracks || !tracks.length) return; // плеер ещё не готов - попробуем на следующем тике
       const maxTrack = tracks.reduce((a, b) => (b.size.height > a.size.height ? b : a));
       const current = api.info.currentQuality$.getValue();
       const isAuto = api.info.isAutoQualityEnabled$.getValue();
-      if (!isAuto && current === maxTrack.quality) return;
-
-      // VK убрали из плеера экшен setQuality - теперь качество и авто-переключение
-      // это отдельные стейт-машины (desiredState.videoTrack / .autoVideoTrackSwitching),
-      // каждая со своим setState(). Авто обязательно выключать явно - иначе ABR
-      // почти сразу перезапишет наш выбор обратно.
-      const desired = api.desiredState;
-      if (
-        desired &&
-        desired.autoVideoTrackSwitching && typeof desired.autoVideoTrackSwitching.setState === 'function' &&
-        desired.videoTrack && typeof desired.videoTrack.setState === 'function'
-      ) {
-        desired.autoVideoTrackSwitching.setState(false);
-        desired.videoTrack.setState(maxTrack);
-        return;
+      if (isAuto || current !== maxTrack.quality) {
+        // VK убрали из плеера экшен setQuality - теперь качество и авто-переключение
+        // это отдельные стейт-машины (desiredState.videoTrack / .autoVideoTrackSwitching),
+        // каждая со своим setState(). Авто обязательно выключать явно - иначе ABR
+        // почти сразу перезапишет наш выбор обратно.
+        const desired = api.desiredState;
+        if (
+          desired &&
+          desired.autoVideoTrackSwitching && typeof desired.autoVideoTrackSwitching.setState === 'function' &&
+          desired.videoTrack && typeof desired.videoTrack.setState === 'function'
+        ) {
+          desired.autoVideoTrackSwitching.setState(false);
+          desired.videoTrack.setState(maxTrack);
+        } else if (api.actions && typeof api.actions.setQuality === 'function') {
+          // Фоллбэк на старый API (вдруг сайт откатит обновление)
+          api.actions.setQuality(maxTrack.quality, false);
+        }
       }
-
-      // Фоллбэк на старый API (вдруг сайт откатит обновление)
-      if (api.actions && typeof api.actions.setQuality === 'function') {
-        api.actions.setQuality(maxTrack.quality, false);
-      }
+      qualityEnforcedForEl = api.el;
     } catch (e) {
-      // API плеера снова изменилось / недоступно - просто пропускаем эту итерацию
+      // API плеера снова изменилось / недоступно - не помечаем как выполненное,
+      // попробуем ещё раз на следующем тике
     }
   }
 
