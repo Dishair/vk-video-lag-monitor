@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.2
-// @description  Индикатор лага и скорости в шапке чата (ЛКМ = мягкий ресинк, ПКМ = вкл/выкл авто), умный автодогон до ~1.8 с через нативный движок VK, авторелоад при лаге >10 с, максимальное качество и таймстампы ЧЧ:ММ:СС в чате на live.vkvideo.ru
+// @version      6.3
+// @description  Индикатор лага и скорости + панель настроек: умный антилаг до ~1.8 с, авторелоад при >10 с, максимальное качество, inline-таймстампы ЧЧ:ММ:СС и настраиваемый шрифт чата (14 px по умолчанию) на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -13,8 +13,10 @@
   'use strict';
 
   const PANEL_ID = 'vk-lag-monitor-badge';
+  const MENU_ID = 'vk-live-enhancer-menu';
   const STYLE_ID = 'vk-lag-monitor-style';
-  const STORAGE_AUTO_KEY = 'vklm_auto_enabled';
+  const STORAGE_SETTINGS_KEY = 'vkle_settings_v1';
+  const LEGACY_AUTO_KEY = 'vklm_auto_enabled';
 
   // Потолок адекватности: выше него лаг всё равно нечитаем для человека (и во
   // время ресинка плеер иногда на мгновение отдаёт в liveLatency$ совсем дикие
@@ -26,11 +28,6 @@
   const LAG_SANITY_MAX = 3600;
 
   // Параметры умного автодогона:
-  // В DASH_LIVE_CMAF у VK встроенный цикл догона (DashProviderPlayer) читает
-  // core.tuning.dashCmafLive.lowLatency на каждом тике. По умолчанию там 3000 мс / ±0.05.
-  // Опускаем цель до 1800 мс с адаптивным подъёмом при сталлах и асимметричным
-  // ускорением (1.10x–1.15x при догоне, 0.95x при просадке буфера).
-  const TARGET_OFFSET_MIN_MS = 1800;
   const TARGET_OFFSET_MAX_MS = 4000;
   const TARGET_OFFSET_DEVIATION_MS = 200;
   const STALL_BUMP_MS = 400;
@@ -40,34 +37,73 @@
   const CATCHUP_SPEEDUP_FAST = 0.15;   // 1.15x при лаге > 5 с
   const CATCHUP_SLOWDOWN = 0.05;       // 0.95x при просадке буфера ниже цели
 
-  // Параметры фоллбэк-догона (если стрим не в DASH_LIVE_CMAF low-latency и нативный
-  // цикл VK не работает).
+  // Параметры фоллбэк-догона (если стрим не в DASH_LIVE_CMAF low-latency).
   const FALLBACK_TARGET_LAG_S = 4.0;
   const FALLBACK_ENGAGE_LAG_S = 4.5;
 
-  // Параметры авторелоада при большом отставании (>10 с).
-  const AUTO_RELOAD_BASE_LAG_S = 10;
+  // Параметры авторелоада.
   const AUTO_RELOAD_CONFIRM_TICKS = 3; // 3 сек подряд выше порога (отсекаем разовые скачки)
   const AUTO_RELOAD_COOLDOWN_MS = 15000;
 
   // Максимум записей в кэше таймстампов сообщений чата.
   const CHAT_TS_CACHE_MAX = 2000;
 
-  let autoEnabled = loadAutoEnabled();
+  const DEFAULT_SETTINGS = {
+    antiLag: true,
+    targetOffsetMs: 1800,
+    autoReload: true,
+    reloadThresholdS: 10,
+    maxQuality: true,
+    chatTimestamps: true,
+    customFontEnabled: true,
+    chatFontSize: 14,
+  };
 
-  function loadAutoEnabled() {
-    try {
-      const saved = localStorage.getItem(STORAGE_AUTO_KEY);
-      return saved === null ? true : saved !== '0';
-    } catch (e) {
-      return true;
-    }
+  function clampNum(val, min, max, fallback) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
   }
 
-  function saveAutoEnabled(val) {
+  function loadSettings() {
+    const out = { ...DEFAULT_SETTINGS };
     try {
-      localStorage.setItem(STORAGE_AUTO_KEY, val ? '1' : '0');
+      const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed.antiLag === 'boolean') out.antiLag = parsed.antiLag;
+        if (typeof parsed.autoReload === 'boolean') out.autoReload = parsed.autoReload;
+        if (typeof parsed.maxQuality === 'boolean') out.maxQuality = parsed.maxQuality;
+        if (typeof parsed.chatTimestamps === 'boolean') out.chatTimestamps = parsed.chatTimestamps;
+        if (typeof parsed.customFontEnabled === 'boolean') out.customFontEnabled = parsed.customFontEnabled;
+        out.targetOffsetMs = Math.round(clampNum(parsed.targetOffsetMs, 1400, 3600, out.targetOffsetMs) / 100) * 100;
+        out.reloadThresholdS = Math.round(clampNum(parsed.reloadThresholdS, 6, 30, out.reloadThresholdS));
+        out.chatFontSize = Math.round(clampNum(parsed.chatFontSize, 11, 22, out.chatFontSize));
+      } else {
+        // Плавная миграция со старого ключа v6.0–6.2
+        const legacy = localStorage.getItem(LEGACY_AUTO_KEY);
+        if (legacy === '0') {
+          out.antiLag = false;
+          out.autoReload = false;
+        }
+      }
     } catch (e) {}
+    return out;
+  }
+
+  function saveSettings() {
+    try {
+      localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
+    } catch (e) {}
+  }
+
+  let settings = loadSettings();
+
+  function applyDocumentSettings() {
+    const root = document.documentElement;
+    root.classList.toggle('vklm-ts-enabled', !!settings.chatTimestamps);
+    root.classList.toggle('vklm-custom-font', !!settings.customFontEnabled);
+    root.style.setProperty('--vklm-chat-font-size', `${settings.chatFontSize}px`);
   }
 
   function injectStyles() {
@@ -78,32 +114,55 @@
       #${PANEL_ID} {
         display: inline-flex;
         align-items: center;
-        gap: 6px;
         height: 30px;
-        padding: 0 10px;
         border-radius: 6px;
         background: rgba(255, 255, 255, 0.08);
         font: 12px/1 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
         color: #fff;
-        cursor: pointer;
         user-select: none;
         white-space: nowrap;
         flex: none;
         opacity: 1;
         transition: opacity 0.2s ease;
-      }
-      #${PANEL_ID}:hover {
-        background: rgba(255, 255, 255, 0.16);
+        overflow: hidden;
       }
       #${PANEL_ID}[data-kind="floating"] {
         position: fixed;
-        z-index: 2147483647;
+        z-index: 2147483646;
         background: rgba(20, 20, 20, 0.85);
         border: 1px solid rgba(255, 255, 255, 0.15);
       }
       #${PANEL_ID}.vklm-idle-hidden {
         opacity: 0;
         pointer-events: none;
+      }
+      #${PANEL_ID} .vklm-main {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 100%;
+        padding: 0 8px 0 10px;
+        cursor: pointer;
+      }
+      #${PANEL_ID} .vklm-main:hover,
+      #${PANEL_ID} .vklm-gear:hover,
+      #${PANEL_ID} .vklm-gear.vklm-gear-open {
+        background: rgba(255, 255, 255, 0.14);
+      }
+      #${PANEL_ID} .vklm-gear {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 100%;
+        padding: 0 7px;
+        border-left: 1px solid rgba(255, 255, 255, 0.1);
+        cursor: pointer;
+        opacity: 0.78;
+        font-size: 13px;
+      }
+      #${PANEL_ID} .vklm-gear:hover,
+      #${PANEL_ID} .vklm-gear.vklm-gear-open {
+        opacity: 1;
       }
       #${PANEL_ID} .vklm-dot {
         width: 7px;
@@ -124,7 +183,7 @@
         color: #ffb020;
       }
       #${PANEL_ID} .vklm-rate.vklm-rate-off {
-        color: rgba(255, 255, 255, 0.35);
+        color: rgba(255, 255, 255, 0.32);
         text-decoration: line-through;
       }
       #${PANEL_ID} .vklm-icon {
@@ -140,27 +199,170 @@
         to { transform: rotate(360deg); }
       }
 
-      /* Таймстампы ЧЧ:ММ:СС в сообщениях чата */
-      [data-test-id="ChatMessage:root"] [class*="ChatMessage_message_"] {
-        display: flex !important;
-        align-items: baseline;
+      /* Поповер настроек VK Video Live Enhancer */
+      #${MENU_ID} {
+        position: fixed;
+        z-index: 2147483647;
+        width: 276px;
+        padding: 12px;
+        border-radius: 10px;
+        background: #1d1e22;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+        font: 13px/1.35 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+        color: #f0f2f5;
+        user-select: none;
+        box-sizing: border-box;
       }
-      [data-test-id="ChatMessage:root"] [class*="ChatMessage_publishTime_"] {
+      #${MENU_ID} .vkle-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding-bottom: 8px;
+        margin-bottom: 8px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      #${MENU_ID} .vkle-title {
+        font-weight: 600;
+        font-size: 13px;
+        color: #fff;
+      }
+      #${MENU_ID} .vkle-reset {
+        background: none;
+        border: none;
+        color: rgba(255, 255, 255, 0.5);
+        font-size: 11px;
+        cursor: pointer;
+        padding: 2px 5px;
+        border-radius: 4px;
+      }
+      #${MENU_ID} .vkle-reset:hover {
+        color: #fff;
+        background: rgba(255, 255, 255, 0.08);
+      }
+      #${MENU_ID} .vkle-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 5px 0;
+      }
+      #${MENU_ID} .vkle-subrow {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 2px 0 6px 8px;
+        font-size: 12px;
+        color: rgba(255, 255, 255, 0.68);
+      }
+      #${MENU_ID} .vkle-subrow.vkle-disabled {
+        opacity: 0.4;
+        pointer-events: none;
+      }
+      #${MENU_ID} .vkle-sep {
+        height: 1px;
+        background: rgba(255, 255, 255, 0.08);
+        margin: 6px 0;
+      }
+      #${MENU_ID} .vkle-switch {
+        position: relative;
+        width: 34px;
+        height: 19px;
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.18);
+        cursor: pointer;
+        flex: none;
+        transition: background 0.15s ease;
+        border: none;
+        padding: 0;
+      }
+      #${MENU_ID} .vkle-switch::after {
+        content: "";
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 15px;
+        height: 15px;
+        border-radius: 50%;
+        background: #fff;
+        transition: transform 0.15s ease;
+      }
+      #${MENU_ID} .vkle-switch[aria-checked="true"] {
+        background: #3d8bfd;
+      }
+      #${MENU_ID} .vkle-switch[aria-checked="true"]::after {
+        transform: translateX(15px);
+      }
+      #${MENU_ID} .vkle-stepper {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+      #${MENU_ID} .vkle-step-btn {
+        width: 24px;
+        height: 22px;
+        border-radius: 5px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: rgba(255, 255, 255, 0.06);
+        color: #fff;
+        font-size: 13px;
+        line-height: 1;
+        cursor: pointer;
+        padding: 0;
+      }
+      #${MENU_ID} .vkle-step-btn:hover {
+        background: rgba(255, 255, 255, 0.16);
+      }
+      #${MENU_ID} .vkle-step-val {
+        min-width: 44px;
+        text-align: center;
+        font-variant-numeric: tabular-nums;
+        color: #fff;
+        font-weight: 500;
+      }
+      #${MENU_ID} .vkle-status {
+        margin-top: 8px;
+        padding-top: 7px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        font-size: 11px;
+        color: rgba(255, 255, 255, 0.52);
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Inline-таймстампы ЧЧ:ММ:СС: перенос второй строки идёт от левого края под временем */
+      html.vklm-ts-enabled [data-test-id="ChatMessage:root"] [class*="ChatMessage_publishTime_"] {
         display: none !important;
       }
-      [data-test-id="ChatMessage:root"] [data-role="messageMainContent"] {
-        min-width: 0;
-        flex: 1;
+      html:not(.vklm-ts-enabled) .vklm-chat-ts {
+        display: none !important;
       }
       .vklm-chat-ts {
-        flex: none;
-        margin-right: 6px;
-        font-size: 0.85em;
-        line-height: 1.3;
-        color: var(--vkui--color_text_secondary, rgba(160, 160, 175, 0.72));
+        display: inline;
+        margin-right: 5px;
+        font-size: 0.92em;
+        color: var(--vkui--color_text_secondary, #9a9aa6);
         font-variant-numeric: tabular-nums;
         user-select: none;
         white-space: nowrap;
+      }
+
+      /* Оверрайд размера шрифта чата (перекрывает встроенное меню 12/13/15/17/20 сайта) */
+      html.vklm-custom-font [data-test-id="chatContainer"] [class*="ChatBoxBase_root_"] {
+        font-size: var(--vklm-chat-font-size, 14px) !important;
+      }
+      html.vklm-custom-font [data-test-id="ChatMessage:root"],
+      html.vklm-custom-font [data-test-id="ChatMessage:root"] [data-role="messageMainContent"],
+      html.vklm-custom-font [data-test-id="ChatMessage:root"] [class*="ChatMessageAuthorPanel_name_"],
+      html.vklm-custom-font [data-test-id="ChatMessage:root"] [class*="BlockRenderer_markup_"],
+      html.vklm-custom-font [data-test-id="ChatMessage:root"] [class*="ChatMessage_newMemberTitle_"],
+      html.vklm-custom-font [data-test-id="chatContainer"] [class*="ChatSystemMessage_root_"] {
+        font-size: var(--vklm-chat-font-size, 14px) !important;
+        line-height: 1.4 !important;
+      }
+      html.vklm-custom-font [data-test-id="ChatMessage:root"] .vklm-chat-ts {
+        font-size: 0.92em !important;
+        line-height: 1.4 !important;
       }
     `;
     document.head.appendChild(style);
@@ -180,7 +382,7 @@
     return null;
   }
 
-  // --- Таймстампы чата (00:24:30) ---
+  // --- Inline-таймстампы чата (00:30:43) ---
   const TS_FIELD_NAMES = [
     'createdAt', 'created_at', 'publishTime', 'publish_time',
     'timestamp', 'sentAt', 'sent_at', 'time', 'date',
@@ -233,8 +435,6 @@
     return null;
   }
 
-  // Пытаемся достать точное серверное время сообщения из React Fiber (чтобы даже
-  // загруженная история чата показывала реальные ЧЧ:ММ:СС, а не время открытия вкладки).
   function extractMessageDate(msgEl) {
     try {
       const keys = Object.keys(msgEl);
@@ -269,8 +469,6 @@
     } else {
       const now = new Date();
       const nowText = formatTimestamp(now);
-      // Если в DOM уже есть нативное время VK (ЧЧ:ММ) и оно отличается от текущего
-      // (старое сообщение из истории при недоступном React Fiber), не подменяем его текущим временем.
       const nativeEl = msgEl.querySelector('[class*="ChatMessage_publishTime_"]');
       const nativeText = nativeEl ? nativeEl.textContent.trim() : '';
       if (/^\d{2}:\d{2}$/.test(nativeText) && nativeText !== nowText.slice(0, 5)) {
@@ -290,17 +488,17 @@
     return text;
   }
 
+  // Вставляем время внутрь [data-role="messageMainContent"] первым inline-узлом перед ником,
+  // чтобы длинное сообщение переносилось обратно к левому краю (под таймстамп), как на Twitch/7TV.
   function stampMessage(msgEl) {
     if (!msgEl || msgEl.nodeType !== 1) return;
-    const msgBody = msgEl.querySelector('[class*="ChatMessage_message_"]');
-    if (!msgBody || msgBody.querySelector('.vklm-chat-ts')) return;
-    const mainContent = msgBody.querySelector('[data-role="messageMainContent"]');
-    if (!mainContent) return;
+    const mainContent = msgEl.querySelector('[data-role="messageMainContent"]');
+    if (!mainContent || mainContent.querySelector('.vklm-chat-ts')) return;
 
     const tsEl = document.createElement('span');
     tsEl.className = 'vklm-chat-ts';
     tsEl.textContent = getMessageTimestampText(msgEl);
-    msgBody.insertBefore(tsEl, mainContent);
+    mainContent.insertBefore(tsEl, mainContent.firstChild);
   }
 
   function stampAllMessages(root) {
@@ -346,9 +544,7 @@
     chatObserver.observe(container, { childList: true, subtree: true });
   }
 
-  // <vk-video-player> хранит реактивный стор плеера (RxJS-подобные *$ поля,
-  // desiredState, tuning и готовые экшены типа switchToActiveLive) - используем
-  // его напрямую, это надёжнее и не мигает UI, в отличие от кликов по DOM-меню.
+  // --- API плеера ---
   function getPlayerApi() {
     const el = document.querySelector('vk-video-player');
     if (!el || !el.store) return null;
@@ -376,32 +572,30 @@
     };
   }
 
-  // Состояние на экземпляр плеера (сбрасывается при смене канала/пересоздании плеера).
+  // Состояние на экземпляр плеера.
   let trackedPlayerEl = null;
   let qualityEnforcedForEl = null;
   let lowLatencyEnforcedForEl = null;
   let originalLlTuning = null;
-  let currentTargetOffsetMs = TARGET_OFFSET_MIN_MS;
+  let currentTargetOffsetMs = settings.targetOffsetMs;
   let lastStallAt = 0;
   let lastRelaxAt = 0;
   let highLagStreak = 0;
   let lastReloadAt = 0;
-  let effectiveReloadThresholdS = AUTO_RELOAD_BASE_LAG_S;
+  let effectiveReloadThresholdS = settings.reloadThresholdS;
   let consecutiveHighReloads = 0;
   let pendingReloadCheckAt = 0;
   let fallbackCatchupActive = false;
+  let lastStatusInfo = { bufAhead: null, mode: '—' };
 
-  // Привязка обработчика сталлов к текущему <video>.
   let trackedVideoEl = null;
   function bindVideoListeners(video) {
     if (!video || video === trackedVideoEl) return;
     trackedVideoEl = video;
     const onStall = () => {
-      if (!autoEnabled || video.paused || video.seeking) return;
+      if (!settings.antiLag || video.paused || video.seeking) return;
       const now = Date.now();
-      // Игнорируем waiting сразу после ресинка (первые 4 с) - это нормальная подкачка буфера.
       if (now - lastReloadAt < 4000) return;
-      // Дебаунс: не чаще раза в 4 с, чтобы одна буферизация не улетела сразу в потолок.
       if (now - lastStallAt < 4000) return;
       lastStallAt = now;
       lastRelaxAt = now;
@@ -416,20 +610,19 @@
   function resetPlayerState(el) {
     trackedPlayerEl = el;
     originalLlTuning = null;
-    currentTargetOffsetMs = TARGET_OFFSET_MIN_MS;
+    currentTargetOffsetMs = settings.targetOffsetMs;
     lastStallAt = 0;
     lastRelaxAt = Date.now();
     highLagStreak = 0;
     lastReloadAt = 0;
-    effectiveReloadThresholdS = AUTO_RELOAD_BASE_LAG_S;
+    effectiveReloadThresholdS = settings.reloadThresholdS;
     consecutiveHighReloads = 0;
     pendingReloadCheckAt = 0;
     fallbackCatchupActive = false;
   }
 
-  // Качество форсируем на максимум только один раз за посещение страницы - дальше
-  // не мешаем, если пользователь сам вручную переключил его в настройках плеера.
   function enforceMaxQuality(api) {
+    if (!settings.maxQuality) return;
     if (qualityEnforcedForEl === api.el) return;
     try {
       const tracks = api.info.availableVideoTracks$.getValue();
@@ -454,12 +647,12 @@
     } catch (e) {}
   }
 
-  // Один раз за загрузку плеера проверяем, включён ли режим низкой задержки (Low Latency).
   function enforceLowLatencyOnce(api) {
+    if (!settings.antiLag) return;
     if (lowLatencyEnforcedForEl === api.el) return;
     try {
       const isLive = api.info.isLive$?.getValue?.();
-      if (isLive === undefined) return; // плеер ещё не определил тип стрима
+      if (isLive === undefined) return;
       if (isLive && api.desiredState?.isLowLatency?.getState?.() === false) {
         if (typeof api.player.setLiveLowLatency === 'function') {
           api.player.setLiveLowLatency(true);
@@ -490,7 +683,6 @@
 
   function isUserInDvr(api) {
     try {
-      // При перемотке пользователем назад по таймлайну движок VK ставит isActiveLive$ = false.
       const engineActive = api?.engine?.isActiveLive$?.getValue?.();
       if (engineActive === false) return true;
     } catch (e) {}
@@ -519,7 +711,7 @@
     lastReloadAt = now;
     highLagStreak = 0;
     if (isManual) {
-      effectiveReloadThresholdS = AUTO_RELOAD_BASE_LAG_S;
+      effectiveReloadThresholdS = settings.reloadThresholdS;
       consecutiveHighReloads = 0;
       pendingReloadCheckAt = 0;
     } else {
@@ -548,7 +740,6 @@
     }
   }
 
-  // Умный автодогон + авторелоад при лаге > 10 с.
   function runSmartCatchup(api, video, lag, bufAhead) {
     if (!video) return;
     const ll = api?.tuning?.dashCmafLive?.lowLatency || null;
@@ -560,21 +751,12 @@
       };
     }
 
-    if (!autoEnabled) {
-      restoreNativeTuning(api);
-      if (fallbackCatchupActive) {
-        video.playbackRate = 1.0;
-        fallbackCatchupActive = false;
-      }
-      highLagStreak = 0;
-      return;
+    const now = Date.now();
+    const minTargetMs = settings.targetOffsetMs;
+    if (currentTargetOffsetMs < minTargetMs) {
+      currentTargetOffsetMs = minTargetMs;
     }
 
-    const now = Date.now();
-
-    // После авторелоада через 4 с проверяем, реально ли канал способен идти ниже порога.
-    // Если 2 авторелоада подряд не сбили лаг (например, у стримера стандартная задержка 15 с),
-    // поднимаем порог для этого канала, чтобы не зациклиться в вечных перезагрузках.
     if (pendingReloadCheckAt && now >= pendingReloadCheckAt) {
       pendingReloadCheckAt = 0;
       if (typeof lag === 'number' && lag < LAG_SANITY_MAX && lag > effectiveReloadThresholdS) {
@@ -587,18 +769,12 @@
       }
     }
 
-    // Не вмешиваемся на паузе, после окончания трансляции или если зритель отмотал в DVR.
-    if (video.paused || video.ended || isUserInDvr(api)) {
-      highLagStreak = 0;
-      if (fallbackCatchupActive) {
-        video.playbackRate = 1.0;
-        fallbackCatchupActive = false;
-      }
-      return;
-    }
+    const pausedOrDvr = video.paused || video.ended || isUserInDvr(api);
 
-    // 1) Авторелоад при лаге > порога (по умолчанию 10 с) 3 секунды подряд.
-    if (typeof lag === 'number' && lag > effectiveReloadThresholdS && lag < LAG_SANITY_MAX) {
+    // 1) Авторелоад (независимый переключатель).
+    if (!settings.autoReload || pausedOrDvr) {
+      highLagStreak = 0;
+    } else if (typeof lag === 'number' && lag > effectiveReloadThresholdS && lag < LAG_SANITY_MAX) {
       highLagStreak++;
       if (highLagStreak >= AUTO_RELOAD_CONFIRM_TICKS && now - lastReloadAt >= AUTO_RELOAD_COOLDOWN_MS) {
         softReload(false);
@@ -608,21 +784,39 @@
       highLagStreak = 0;
     }
 
-    // Проактивная защита от исчерпания буфера + плавный возврат цели вниз при стабильной работе.
+    // 2) Умный антилаг / автодогон (независимый переключатель).
+    if (!settings.antiLag) {
+      restoreNativeTuning(api);
+      if (fallbackCatchupActive) {
+        video.playbackRate = 1.0;
+        fallbackCatchupActive = false;
+      }
+      lastStatusInfo = { bufAhead, mode: 'выкл' };
+      return;
+    }
+
+    if (pausedOrDvr) {
+      if (fallbackCatchupActive) {
+        video.playbackRate = 1.0;
+        fallbackCatchupActive = false;
+      }
+      lastStatusInfo = { bufAhead, mode: isUserInDvr(api) ? 'DVR' : 'пауза' };
+      return;
+    }
+
     if (bufAhead !== null && bufAhead < 1.2 && now - lastReloadAt > 4000 && now - lastStallAt > 4000) {
       lastStallAt = now;
       lastRelaxAt = now;
       currentTargetOffsetMs = Math.min(TARGET_OFFSET_MAX_MS, currentTargetOffsetMs + 200);
     } else if (
-      currentTargetOffsetMs > TARGET_OFFSET_MIN_MS &&
+      currentTargetOffsetMs > minTargetMs &&
       now - lastStallAt >= STALL_RELAX_INTERVAL_MS &&
       now - lastRelaxAt >= STALL_RELAX_INTERVAL_MS
     ) {
-      currentTargetOffsetMs = Math.max(TARGET_OFFSET_MIN_MS, currentTargetOffsetMs - STALL_RELAX_MS);
+      currentTargetOffsetMs = Math.max(minTargetMs, currentTargetOffsetMs - STALL_RELAX_MS);
       lastRelaxAt = now;
     }
 
-    // 2) Основной путь: нативный движок DASH_LIVE_CMAF (нулевые конфликты с VK!).
     const engine = api?.engine;
     const nativeLlActive = !!(
       ll &&
@@ -632,6 +826,7 @@
 
     if (nativeLlActive) {
       fallbackCatchupActive = false;
+      lastStatusInfo = { bufAhead, mode: 'LL-CMAF' };
       const smoothedMs = engine?.liveBuffer?.smoothed$?.getValue?.();
       const currentBufMs = typeof smoothedMs === 'number'
         ? smoothedMs
@@ -639,8 +834,6 @@
 
       ll.maxTargetOffset = currentTargetOffsetMs;
       ll.maxTargetOffsetDeviation = TARGET_OFFSET_DEVIATION_MS;
-      // Асимметричная скорость: при догоне ускоряем бодрее (1.10x–1.15x),
-      // а при нехватке буфера позволяем замедляться только мягко (0.95x).
       if (currentBufMs > currentTargetOffsetMs) {
         ll.playbackCatchupSpeedup = lag > 5 ? CATCHUP_SPEEDUP_FAST : CATCHUP_SPEEDUP_NORMAL;
       } else {
@@ -649,7 +842,8 @@
       return;
     }
 
-    // 3) Фоллбэк для стримов без активного DASH_LIVE_CMAF low-latency (обычный DASH/HLS).
+    // Фоллбэк для стримов без активного DASH_LIVE_CMAF low-latency.
+    lastStatusInfo = { bufAhead, mode: 'fallback' };
     const minSafeBufS = Math.max(1.8, currentTargetOffsetMs / 1000);
     if (video.readyState < 3 || bufAhead === null) {
       if (fallbackCatchupActive) {
@@ -699,8 +893,181 @@
     return `${rounded.toFixed(2)}x`;
   }
 
-  // Плеер прячет свою нижнюю панель управления, добавляя ей класс controls-hidden
-  // после нескольких секунд бездействия курсора - синхронизируем с этим floating-бейдж.
+  // --- Поповер настроек ---
+  function isMenuOpen() {
+    return !!document.getElementById(MENU_ID);
+  }
+
+  function closeSettingsMenu() {
+    document.getElementById(MENU_ID)?.remove();
+    document.querySelector(`#${PANEL_ID} .vklm-gear`)?.classList.remove('vklm-gear-open');
+  }
+
+  function positionSettingsMenu(menu, badge) {
+    if (!menu || !badge) return;
+    const bRect = badge.getBoundingClientRect();
+    const mWidth = menu.offsetWidth || 276;
+    const mHeight = menu.offsetHeight || 280;
+    let left = bRect.right - mWidth;
+    if (left < 8) left = 8;
+    if (left + mWidth > window.innerWidth - 8) left = Math.max(8, window.innerWidth - mWidth - 8);
+    let top = bRect.bottom + 8;
+    if (top + mHeight > window.innerHeight - 8) {
+      top = Math.max(8, bRect.top - mHeight - 8);
+    }
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  }
+
+  function renderSettingsMenuContent(menu) {
+    const bufText = lastStatusInfo.bufAhead !== null ? `${lastStatusInfo.bufAhead.toFixed(1)} с` : '—';
+    const curTargetText = `${(currentTargetOffsetMs / 1000).toFixed(1)} с`;
+    menu.innerHTML = `
+      <div class="vkle-header">
+        <span class="vkle-title">VK Video Live Enhancer</span>
+        <button type="button" class="vkle-reset" data-action="reset" title="Сбросить настройки по умолчанию">Сброс</button>
+      </div>
+
+      <div class="vkle-row">
+        <span>Умный антилаг</span>
+        <button type="button" class="vkle-switch" data-key="antiLag" role="switch" aria-checked="${settings.antiLag}"></button>
+      </div>
+      <div class="vkle-subrow ${settings.antiLag ? '' : 'vkle-disabled'}">
+        <span>Целевой буфер</span>
+        <div class="vkle-stepper">
+          <button type="button" class="vkle-step-btn" data-step="targetOffsetMs" data-delta="-200">−</button>
+          <span class="vkle-step-val">${(settings.targetOffsetMs / 1000).toFixed(1)} с</span>
+          <button type="button" class="vkle-step-btn" data-step="targetOffsetMs" data-delta="200">+</button>
+        </div>
+      </div>
+
+      <div class="vkle-row">
+        <span>Авторелоад при лаге</span>
+        <button type="button" class="vkle-switch" data-key="autoReload" role="switch" aria-checked="${settings.autoReload}"></button>
+      </div>
+      <div class="vkle-subrow ${settings.autoReload ? '' : 'vkle-disabled'}">
+        <span>Порог релоада</span>
+        <div class="vkle-stepper">
+          <button type="button" class="vkle-step-btn" data-step="reloadThresholdS" data-delta="-2">−</button>
+          <span class="vkle-step-val">${settings.reloadThresholdS} с</span>
+          <button type="button" class="vkle-step-btn" data-step="reloadThresholdS" data-delta="2">+</button>
+        </div>
+      </div>
+
+      <div class="vkle-row">
+        <span>Макс. качество при входе</span>
+        <button type="button" class="vkle-switch" data-key="maxQuality" role="switch" aria-checked="${settings.maxQuality}"></button>
+      </div>
+
+      <div class="vkle-sep"></div>
+
+      <div class="vkle-row">
+        <span>Таймстампы чата (ЧЧ:ММ:СС)</span>
+        <button type="button" class="vkle-switch" data-key="chatTimestamps" role="switch" aria-checked="${settings.chatTimestamps}"></button>
+      </div>
+
+      <div class="vkle-row">
+        <span>Шрифт чата (свой)</span>
+        <button type="button" class="vkle-switch" data-key="customFontEnabled" role="switch" aria-checked="${settings.customFontEnabled}"></button>
+      </div>
+      <div class="vkle-subrow ${settings.customFontEnabled ? '' : 'vkle-disabled'}">
+        <span>Размер шрифта</span>
+        <div class="vkle-stepper">
+          <button type="button" class="vkle-step-btn" data-step="chatFontSize" data-delta="-1">−</button>
+          <span class="vkle-step-val">${settings.chatFontSize} px</span>
+          <button type="button" class="vkle-step-btn" data-step="chatFontSize" data-delta="1">+</button>
+        </div>
+      </div>
+
+      <div class="vkle-status">Буфер: ${bufText} · Цель: ${curTargetText} · Режим: ${lastStatusInfo.mode}</div>
+    `;
+  }
+
+  function onSettingsChanged(changedKey) {
+    if (changedKey === 'targetOffsetMs' || changedKey === 'reset') {
+      currentTargetOffsetMs = settings.targetOffsetMs;
+    }
+    if (changedKey === 'reloadThresholdS' || changedKey === 'reset') {
+      effectiveReloadThresholdS = settings.reloadThresholdS;
+      consecutiveHighReloads = 0;
+    }
+    if (changedKey === 'maxQuality' && settings.maxQuality) {
+      qualityEnforcedForEl = null;
+    }
+    if (changedKey === 'antiLag' && settings.antiLag) {
+      lowLatencyEnforcedForEl = null;
+    }
+    saveSettings();
+    applyDocumentSettings();
+    updateLoop();
+    const menu = document.getElementById(MENU_ID);
+    const badge = document.getElementById(PANEL_ID);
+    if (menu) {
+      renderSettingsMenuContent(menu);
+      positionSettingsMenu(menu, badge);
+    }
+  }
+
+  function openSettingsMenu(badge) {
+    closeSettingsMenu();
+    const menu = document.createElement('div');
+    menu.id = MENU_ID;
+    renderSettingsMenuContent(menu);
+
+    menu.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const sw = e.target.closest('.vkle-switch');
+      if (sw) {
+        const key = sw.dataset.key;
+        settings[key] = !settings[key];
+        onSettingsChanged(key);
+        return;
+      }
+      const stepBtn = e.target.closest('.vkle-step-btn');
+      if (stepBtn) {
+        const key = stepBtn.dataset.step;
+        const delta = Number(stepBtn.dataset.delta);
+        if (key === 'targetOffsetMs') {
+          settings.targetOffsetMs = Math.round(clampNum(settings.targetOffsetMs + delta, 1400, 3600, 1800) / 100) * 100;
+        } else if (key === 'reloadThresholdS') {
+          settings.reloadThresholdS = Math.round(clampNum(settings.reloadThresholdS + delta, 6, 30, 10));
+        } else if (key === 'chatFontSize') {
+          settings.chatFontSize = Math.round(clampNum(settings.chatFontSize + delta, 11, 22, 14));
+        }
+        onSettingsChanged(key);
+        return;
+      }
+      if (e.target.closest('[data-action="reset"]')) {
+        settings = { ...DEFAULT_SETTINGS };
+        onSettingsChanged('reset');
+      }
+    });
+
+    const host = document.fullscreenElement || document.body;
+    host.appendChild(menu);
+    positionSettingsMenu(menu, badge);
+    badge?.querySelector('.vklm-gear')?.classList.add('vklm-gear-open');
+  }
+
+  function toggleSettingsMenu(badge) {
+    if (isMenuOpen()) closeSettingsMenu();
+    else openSettingsMenu(badge);
+  }
+
+  document.addEventListener('click', (e) => {
+    const menu = document.getElementById(MENU_ID);
+    if (!menu) return;
+    if (menu.contains(e.target)) return;
+    const badge = document.getElementById(PANEL_ID);
+    if (badge && badge.contains(e.target)) return;
+    closeSettingsMenu();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isMenuOpen()) closeSettingsMenu();
+  });
+
+  // --- Синхронизация видимости floating-бейджа с контролами плеера ---
   let cachedControlsWrapper = null;
   function getControlsWrapper() {
     if (cachedControlsWrapper && cachedControlsWrapper.isConnected) return cachedControlsWrapper;
@@ -708,6 +1075,7 @@
     return cachedControlsWrapper;
   }
   function areControlsHidden() {
+    if (isMenuOpen()) return false; // пока открыто меню настроек, бейдж не прячем
     const wrapper = getControlsWrapper();
     if (!wrapper) return false;
     return wrapper.className.toString().includes('controls-hidden');
@@ -716,21 +1084,25 @@
   function buildBadge() {
     const el = document.createElement('div');
     el.id = PANEL_ID;
-    el.title = 'ЛКМ — мягкий ресинк к лайву | ПКМ — вкл/выкл автодогон и авторелоад';
     el.innerHTML = `
-      <span class="vklm-dot"></span>
-      <span class="vklm-label">—</span>
-      <span class="vklm-rate"></span>
-      <span class="vklm-icon">⟳</span>
+      <span class="vklm-main" title="ЛКМ — мягкий ресинк к лайву">
+        <span class="vklm-dot"></span>
+        <span class="vklm-label">—</span>
+        <span class="vklm-rate"></span>
+        <span class="vklm-icon">⟳</span>
+      </span>
+      <span class="vklm-gear" title="Настройки VK Video Live Enhancer">⚙</span>
     `;
-    el.addEventListener('click', () => {
+    el.querySelector('.vklm-main').addEventListener('click', () => {
       softReload(true);
+    });
+    el.querySelector('.vklm-gear').addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleSettingsMenu(el);
     });
     el.addEventListener('contextmenu', (e) => {
       e.preventDefault();
-      autoEnabled = !autoEnabled;
-      saveAutoEnabled(autoEnabled);
-      updateLoop();
+      toggleSettingsMenu(el);
     });
     return el;
   }
@@ -757,14 +1129,11 @@
   function positionFloatingBadge(badge, video) {
     if (!video) return;
     const rect = video.getBoundingClientRect();
-    const width = badge.offsetWidth || 155;
+    const width = badge.offsetWidth || 175;
     const height = badge.offsetHeight || 30;
     let top = Math.max(8, topOffsetForVideo(rect));
     let rightEdge = rect.right - 12;
 
-    // Когда чат свёрнут, в правом верхнем углу видео появляется круглая кнопка
-    // открытия чата (ChatButton_button_*) - сдвигаем бейдж левее неё на 10 px
-    // и выравниваем по вертикальному центру кнопки, чтобы не было наезда.
     const scope = document.fullscreenElement || document;
     const chatBtn = scope.querySelector('[class*="ChatButton_button_"]');
     if (chatBtn) {
@@ -786,6 +1155,7 @@
     if (badge && badge.dataset.kind !== kind) {
       badge.remove();
       badge = null;
+      closeSettingsMenu();
     }
     if (!badge) {
       badge = buildBadge();
@@ -815,6 +1185,7 @@
 
   function updateLoop() {
     injectStyles();
+    applyDocumentSettings();
     ensureChatObserver();
 
     const api = getPlayerApi();
@@ -834,6 +1205,7 @@
     if (typeof lag !== 'number' || Number.isNaN(lag)) {
       if (!api && !video) {
         document.getElementById(PANEL_ID)?.remove();
+        closeSettingsMenu();
       }
       return;
     }
@@ -847,18 +1219,27 @@
     const rateEl = badge.querySelector('.vklm-rate');
     const rate = video ? video.playbackRate : 1.0;
     rateEl.classList.remove('vklm-rate-fast', 'vklm-rate-slow', 'vklm-rate-off');
-    if (!autoEnabled) {
-      rateEl.textContent = `${formatRate(rate)} (выкл)`;
+    rateEl.textContent = formatRate(rate);
+    if (!settings.antiLag) {
       rateEl.classList.add('vklm-rate-off');
-    } else {
-      rateEl.textContent = formatRate(rate);
-      if (rate > 1.01) rateEl.classList.add('vklm-rate-fast');
-      else if (rate < 0.99) rateEl.classList.add('vklm-rate-slow');
+    } else if (rate > 1.01) {
+      rateEl.classList.add('vklm-rate-fast');
+    } else if (rate < 0.99) {
+      rateEl.classList.add('vklm-rate-slow');
     }
 
-    // После обновления текста пересчитаем позицию в floating-режиме, чтобы ширина была точной.
     if (badge.dataset.kind === 'floating' && video) {
       positionFloatingBadge(badge, video);
+    }
+
+    const menu = document.getElementById(MENU_ID);
+    if (menu) {
+      const statusEl = menu.querySelector('.vkle-status');
+      if (statusEl) {
+        const bufText = bufAhead !== null ? `${bufAhead.toFixed(1)} с` : '—';
+        statusEl.textContent = `Буфер: ${bufText} · Цель: ${(currentTargetOffsetMs / 1000).toFixed(1)} с · Режим: ${lastStatusInfo.mode}`;
+      }
+      positionSettingsMenu(menu, badge);
     }
 
     let color = '#3fd15e';
@@ -868,13 +1249,13 @@
 
     const bufText = bufAhead !== null ? `${bufAhead.toFixed(1)} с` : '—';
     const dvrHint = isUserInDvr(api) ? ' [DVR]' : '';
-    const autoStateText = autoEnabled
-      ? `ВКЛ (цель ${(currentTargetOffsetMs / 1000).toFixed(1)} с, релоад >${effectiveReloadThresholdS} с)${dvrHint}`
-      : 'ВЫКЛ';
-    badge.title =
+    const antiLagTxt = settings.antiLag ? `ВКЛ (${(currentTargetOffsetMs / 1000).toFixed(1)} с)` : 'ВЫКЛ';
+    const reloadTxt = settings.autoReload ? `>${effectiveReloadThresholdS} с` : 'ВЫКЛ';
+    badge.querySelector('.vklm-main').title =
       `Лаг: ${lag > LAG_DISPLAY_CAP ? `>${LAG_DISPLAY_CAP}` : lag.toFixed(1)} с | ` +
-      `Буфер: ${bufText} | Скорость: ${formatRate(rate)} | Авто: ${autoStateText}\n` +
-      `ЛКМ — мягкий ресинк к лайву | ПКМ — вкл/выкл автодогон и авторелоад`;
+      `Буфер: ${bufText} | Скорость: ${formatRate(rate)}${dvrHint}\n` +
+      `Антилаг: ${antiLagTxt} | Авторелоад: ${reloadTxt}\n` +
+      `ЛКМ — мягкий ресинк к лайву | ⚙ / ПКМ — настройки`;
   }
 
   let idleSyncScheduled = false;
@@ -893,7 +1274,10 @@
   }
 
   document.addEventListener('mousemove', scheduleIdleSync, { passive: true });
-  document.addEventListener('fullscreenchange', updateLoop);
+  document.addEventListener('fullscreenchange', () => {
+    closeSettingsMenu();
+    updateLoop();
+  });
 
   setInterval(updateLoop, 1000);
   updateLoop();
