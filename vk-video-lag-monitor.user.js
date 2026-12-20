@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         VK Video Live - Lag Monitor, Soft Reload & Max Quality
+// @name         VK Video Live - Lag Monitor, Soft Reload, Smart Catch-Up & Max Quality
 // @namespace    https://tampermonkey.net/
-// @version      5.7
-// @description  Встраивает индикатор лага в шапку чата (клик = мягкий ресинк к лайву), один раз за посещение ставит максимальное качество (не мешая ручному понижению) и в fullscreen/при бездействии курсора ведёт себя как остальные элементы плеера на live.vkvideo.ru
+// @version      6.0
+// @description  Индикатор лага и скорости в шапке чата (ЛКМ = мягкий ресинк, ПКМ = вкл/выкл авто), умный автодогон до ~1.8 с через нативный движок VK с защитой от буферизации, авторелоад при лаге >10 с и максимальное качество на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -14,6 +14,58 @@
 
   const PANEL_ID = 'vk-lag-monitor-badge';
   const STYLE_ID = 'vk-lag-monitor-style';
+  const STORAGE_AUTO_KEY = 'vklm_auto_enabled';
+
+  // Потолок адекватности: выше него лаг всё равно нечитаем для человека (и во
+  // время ресинка плеер иногда на мгновение отдаёт в liveLatency$ совсем дикие
+  // значения вроде общего времени стрима) - в обоих случаях показываем просто
+  // ">60", без разницы, 61 там на самом деле или 38000.
+  const LAG_DISPLAY_CAP = 60;
+  // Значения выше часа - почти наверняка артефакт ресинка (длина стрима вместо лага),
+  // на них авторелоад не триггерим.
+  const LAG_SANITY_MAX = 3600;
+
+  // Параметры умного автодогона:
+  // В DASH_LIVE_CMAF у VK встроенный цикл догона (DashProviderPlayer) читает
+  // core.tuning.dashCmafLive.lowLatency на каждом тике. По умолчанию там 3000 мс / ±0.05.
+  // Опускаем цель до 1800 мс с адаптивным подъёмом при сталлах и асимметричным
+  // ускорением (1.10x–1.15x при догоне, 0.95x при просадке буфера).
+  const TARGET_OFFSET_MIN_MS = 1800;
+  const TARGET_OFFSET_MAX_MS = 4000;
+  const TARGET_OFFSET_DEVIATION_MS = 200;
+  const STALL_BUMP_MS = 400;
+  const STALL_RELAX_MS = 150;
+  const STALL_RELAX_INTERVAL_MS = 45000;
+  const CATCHUP_SPEEDUP_NORMAL = 0.10; // 1.10x при небольшом отставании
+  const CATCHUP_SPEEDUP_FAST = 0.15;   // 1.15x при лаге > 5 с
+  const CATCHUP_SLOWDOWN = 0.05;       // 0.95x при просадке буфера ниже цели
+
+  // Параметры фоллбэк-догона (если стрим не в DASH_LIVE_CMAF low-latency и нативный
+  // цикл VK не работает).
+  const FALLBACK_TARGET_LAG_S = 4.0;
+  const FALLBACK_ENGAGE_LAG_S = 4.5;
+
+  // Параметры авторелоада при большом отставании (>10 с).
+  const AUTO_RELOAD_BASE_LAG_S = 10;
+  const AUTO_RELOAD_CONFIRM_TICKS = 3; // 3 сек подряд выше порога (отсекаем разовые скачки)
+  const AUTO_RELOAD_COOLDOWN_MS = 15000;
+
+  let autoEnabled = loadAutoEnabled();
+
+  function loadAutoEnabled() {
+    try {
+      const saved = localStorage.getItem(STORAGE_AUTO_KEY);
+      return saved === null ? true : saved !== '0';
+    } catch (e) {
+      return true;
+    }
+  }
+
+  function saveAutoEnabled(val) {
+    try {
+      localStorage.setItem(STORAGE_AUTO_KEY, val ? '1' : '0');
+    } catch (e) {}
+  }
 
   function injectStyles() {
     if (document.getElementById(STYLE_ID)) return;
@@ -56,6 +108,22 @@
         border-radius: 50%;
         flex: none;
       }
+      #${PANEL_ID} .vklm-rate {
+        font-size: 11px;
+        color: rgba(255, 255, 255, 0.55);
+        font-variant-numeric: tabular-nums;
+      }
+      #${PANEL_ID} .vklm-rate.vklm-rate-fast {
+        color: #4dd0e1;
+        font-weight: 600;
+      }
+      #${PANEL_ID} .vklm-rate.vklm-rate-slow {
+        color: #ffb020;
+      }
+      #${PANEL_ID} .vklm-rate.vklm-rate-off {
+        color: rgba(255, 255, 255, 0.35);
+        text-decoration: line-through;
+      }
       #${PANEL_ID} .vklm-icon {
         opacity: 0.7;
         font-size: 12px;
@@ -86,9 +154,9 @@
     return null;
   }
 
-  // <vk-video-player> хранит реактивный стор плеера (RxJS-подобные *$ поля и
-  // готовые экшены типа setQuality/switchToActiveLive) - используем его напрямую,
-  // это надёжнее и не мигает UI, в отличие от кликов по DOM-меню настроек.
+  // <vk-video-player> хранит реактивный стор плеера (RxJS-подобные *$ поля,
+  // desiredState, tuning и готовые экшены типа switchToActiveLive) - используем
+  // его напрямую, это надёжнее и не мигает UI, в отличие от кликов по DOM-меню.
   function getPlayerApi() {
     const el = document.querySelector('vk-video-player');
     if (!el || !el.store) return null;
@@ -100,28 +168,84 @@
     }
     if (!player || !player.info) return null;
     const actions = el.store.actions && el.store.actions.internal;
-    return { el, info: player.info, actions, desiredState: player.desiredState };
+    let engine = null;
+    try {
+      engine = player.providerContainer?.current$?.value?.provider?.player || null;
+    } catch (e) {}
+    return {
+      el,
+      player,
+      info: player.info,
+      actions,
+      desiredState: player.desiredState,
+      storeState: el.store.state || null,
+      tuning: player.tuning || null,
+      engine,
+    };
+  }
+
+  // Состояние на экземпляр плеера (сбрасывается при смене канала/пересоздании плеера).
+  let trackedPlayerEl = null;
+  let qualityEnforcedForEl = null;
+  let lowLatencyEnforcedForEl = null;
+  let originalLlTuning = null;
+  let currentTargetOffsetMs = TARGET_OFFSET_MIN_MS;
+  let lastStallAt = 0;
+  let lastRelaxAt = 0;
+  let highLagStreak = 0;
+  let lastReloadAt = 0;
+  let effectiveReloadThresholdS = AUTO_RELOAD_BASE_LAG_S;
+  let consecutiveHighReloads = 0;
+  let pendingReloadCheckAt = 0;
+  let fallbackCatchupActive = false;
+
+  // Привязка обработчика сталлов к текущему <video>.
+  let trackedVideoEl = null;
+  function bindVideoListeners(video) {
+    if (!video || video === trackedVideoEl) return;
+    trackedVideoEl = video;
+    const onStall = () => {
+      if (!autoEnabled || video.paused || video.seeking) return;
+      const now = Date.now();
+      // Игнорируем waiting сразу после ресинка (первые 4 с) - это нормальная подкачка буфера.
+      if (now - lastReloadAt < 4000) return;
+      // Дебаунс: не чаще раза в 4 с, чтобы одна буферизация не улетела сразу в потолок.
+      if (now - lastStallAt < 4000) return;
+      lastStallAt = now;
+      lastRelaxAt = now;
+      if (currentTargetOffsetMs < TARGET_OFFSET_MAX_MS) {
+        currentTargetOffsetMs = Math.min(TARGET_OFFSET_MAX_MS, currentTargetOffsetMs + STALL_BUMP_MS);
+      }
+    };
+    video.addEventListener('waiting', onStall);
+    video.addEventListener('stalled', onStall);
+  }
+
+  function resetPlayerState(el) {
+    trackedPlayerEl = el;
+    originalLlTuning = null;
+    currentTargetOffsetMs = TARGET_OFFSET_MIN_MS;
+    lastStallAt = 0;
+    lastRelaxAt = Date.now();
+    highLagStreak = 0;
+    lastReloadAt = 0;
+    effectiveReloadThresholdS = AUTO_RELOAD_BASE_LAG_S;
+    consecutiveHighReloads = 0;
+    pendingReloadCheckAt = 0;
+    fallbackCatchupActive = false;
   }
 
   // Качество форсируем на максимум только один раз за посещение страницы - дальше
   // не мешаем, если пользователь сам вручную переключил его в настройках плеера.
-  // При перезагрузке страницы (или смене канала, если плеер пересоздаётся) флаг
-  // сбрасывается сам, т.к. идентичность api.el меняется.
-  let qualityEnforcedForEl = null;
-
   function enforceMaxQuality(api) {
     if (qualityEnforcedForEl === api.el) return;
     try {
       const tracks = api.info.availableVideoTracks$.getValue();
-      if (!tracks || !tracks.length) return; // плеер ещё не готов - попробуем на следующем тике
+      if (!tracks || !tracks.length) return;
       const maxTrack = tracks.reduce((a, b) => (b.size.height > a.size.height ? b : a));
       const current = api.info.currentQuality$.getValue();
       const isAuto = api.info.isAutoQualityEnabled$.getValue();
       if (isAuto || current !== maxTrack.quality) {
-        // VK убрали из плеера экшен setQuality - теперь качество и авто-переключение
-        // это отдельные стейт-машины (desiredState.videoTrack / .autoVideoTrackSwitching),
-        // каждая со своим setState(). Авто обязательно выключать явно - иначе ABR
-        // почти сразу перезапишет наш выбор обратно.
         const desired = api.desiredState;
         if (
           desired &&
@@ -131,18 +255,86 @@
           desired.autoVideoTrackSwitching.setState(false);
           desired.videoTrack.setState(maxTrack);
         } else if (api.actions && typeof api.actions.setQuality === 'function') {
-          // Фоллбэк на старый API (вдруг сайт откатит обновление)
           api.actions.setQuality(maxTrack.quality, false);
         }
       }
       qualityEnforcedForEl = api.el;
+    } catch (e) {}
+  }
+
+  // Один раз за загрузку плеера проверяем, включён ли режим низкой задержки (Low Latency).
+  function enforceLowLatencyOnce(api) {
+    if (lowLatencyEnforcedForEl === api.el) return;
+    try {
+      const isLive = api.info.isLive$?.getValue?.();
+      if (isLive === undefined) return; // плеер ещё не определил тип стрима
+      if (isLive && api.desiredState?.isLowLatency?.getState?.() === false) {
+        if (typeof api.player.setLiveLowLatency === 'function') {
+          api.player.setLiveLowLatency(true);
+        } else if (typeof api.desiredState.isLowLatency.setState === 'function') {
+          api.desiredState.isLowLatency.setState(true);
+        }
+      }
+      lowLatencyEnforcedForEl = api.el;
+    } catch (e) {}
+  }
+
+  function getBufferedAhead(video) {
+    if (!video || !video.buffered || !video.buffered.length) return null;
+    try {
+      const ct = video.currentTime;
+      for (let i = 0; i < video.buffered.length; i++) {
+        const start = video.buffered.start(i);
+        const end = video.buffered.end(i);
+        if (ct >= start - 0.5 && ct <= end + 0.5) {
+          return Math.max(0, end - ct);
+        }
+      }
+      return Math.max(0, video.buffered.end(video.buffered.length - 1) - ct);
     } catch (e) {
-      // API плеера снова изменилось / недоступно - не помечаем как выполненное,
-      // попробуем ещё раз на следующем тике
+      return null;
     }
   }
 
-  function softReload() {
+  function isUserInDvr(api) {
+    try {
+      // При перемотке пользователем назад по таймлайну движок VK ставит isActiveLive$ = false.
+      const engineActive = api?.engine?.isActiveLive$?.getValue?.();
+      if (engineActive === false) return true;
+    } catch (e) {}
+    return false;
+  }
+
+  function restoreNativeTuning(api) {
+    const ll = api?.tuning?.dashCmafLive?.lowLatency;
+    if (ll && originalLlTuning) {
+      ll.maxTargetOffset = originalLlTuning.maxTargetOffset;
+      ll.maxTargetOffsetDeviation = originalLlTuning.maxTargetOffsetDeviation;
+      ll.playbackCatchupSpeedup = originalLlTuning.playbackCatchupSpeedup;
+    }
+  }
+
+  function pulseBadge() {
+    const el = document.getElementById(PANEL_ID);
+    if (!el) return;
+    el.classList.remove('vklm-pulse');
+    void el.offsetWidth;
+    el.classList.add('vklm-pulse');
+  }
+
+  function softReload(isManual) {
+    const now = Date.now();
+    lastReloadAt = now;
+    highLagStreak = 0;
+    if (isManual) {
+      effectiveReloadThresholdS = AUTO_RELOAD_BASE_LAG_S;
+      consecutiveHighReloads = 0;
+      pendingReloadCheckAt = 0;
+    } else {
+      pendingReloadCheckAt = now + 4000;
+    }
+    pulseBadge();
+
     const api = getPlayerApi();
     try {
       if (api && api.actions && api.actions.switchToActiveLive) {
@@ -164,33 +356,159 @@
     }
   }
 
-  // Потолок адекватности: выше него лаг всё равно нечитаем для человека (и во
-  // время ресинка плеер иногда на мгновение отдаёт в liveLatency$ совсем дикие
-  // значения вроде общего времени стрима) - в обоих случаях показываем просто
-  // ">60", без разницы, 61 там на самом деле или 38000.
-  const LAG_DISPLAY_CAP = 60;
+  // Умный автодогон + авторелоад при лаге > 10 с.
+  function runSmartCatchup(api, video, lag, bufAhead) {
+    if (!video) return;
+    const ll = api?.tuning?.dashCmafLive?.lowLatency || null;
+    if (ll && !originalLlTuning) {
+      originalLlTuning = {
+        maxTargetOffset: ll.maxTargetOffset,
+        maxTargetOffsetDeviation: ll.maxTargetOffsetDeviation,
+        playbackCatchupSpeedup: ll.playbackCatchupSpeedup,
+      };
+    }
 
-  function getLag(api) {
+    if (!autoEnabled) {
+      restoreNativeTuning(api);
+      if (fallbackCatchupActive) {
+        video.playbackRate = 1.0;
+        fallbackCatchupActive = false;
+      }
+      highLagStreak = 0;
+      return;
+    }
+
+    const now = Date.now();
+
+    // После авторелоада через 4 с проверяем, реально ли канал способен идти ниже порога.
+    // Если 2 авторелоада подряд не сбили лаг (например, у стримера стандартная задержка 15 с),
+    // поднимаем порог для этого канала, чтобы не зациклиться в вечных перезагрузках.
+    if (pendingReloadCheckAt && now >= pendingReloadCheckAt) {
+      pendingReloadCheckAt = 0;
+      if (typeof lag === 'number' && lag < LAG_SANITY_MAX && lag > effectiveReloadThresholdS) {
+        consecutiveHighReloads++;
+        if (consecutiveHighReloads >= 2) {
+          effectiveReloadThresholdS = Math.ceil(lag) + 5;
+        }
+      } else {
+        consecutiveHighReloads = 0;
+      }
+    }
+
+    // Не вмешиваемся на паузе, после окончания трансляции или если зритель отмотал в DVR.
+    if (video.paused || video.ended || isUserInDvr(api)) {
+      highLagStreak = 0;
+      if (fallbackCatchupActive) {
+        video.playbackRate = 1.0;
+        fallbackCatchupActive = false;
+      }
+      return;
+    }
+
+    // 1) Авторелоад при лаге > порога (по умолчанию 10 с) 3 секунды подряд.
+    if (typeof lag === 'number' && lag > effectiveReloadThresholdS && lag < LAG_SANITY_MAX) {
+      highLagStreak++;
+      if (highLagStreak >= AUTO_RELOAD_CONFIRM_TICKS && now - lastReloadAt >= AUTO_RELOAD_COOLDOWN_MS) {
+        softReload(false);
+        return;
+      }
+    } else {
+      highLagStreak = 0;
+    }
+
+    // Проактивная защита от исчерпания буфера + плавный возврат цели вниз при стабильной работе.
+    if (bufAhead !== null && bufAhead < 1.2 && now - lastReloadAt > 4000 && now - lastStallAt > 4000) {
+      lastStallAt = now;
+      lastRelaxAt = now;
+      currentTargetOffsetMs = Math.min(TARGET_OFFSET_MAX_MS, currentTargetOffsetMs + 200);
+    } else if (
+      currentTargetOffsetMs > TARGET_OFFSET_MIN_MS &&
+      now - lastStallAt >= STALL_RELAX_INTERVAL_MS &&
+      now - lastRelaxAt >= STALL_RELAX_INTERVAL_MS
+    ) {
+      currentTargetOffsetMs = Math.max(TARGET_OFFSET_MIN_MS, currentTargetOffsetMs - STALL_RELAX_MS);
+      lastRelaxAt = now;
+    }
+
+    // 2) Основной путь: нативный движок DASH_LIVE_CMAF (нулевые конфликты с VK!).
+    const engine = api?.engine;
+    const nativeLlActive = !!(
+      ll &&
+      engine?.isLowLatency$?.getValue?.() === true &&
+      engine?.isActiveLive$?.getValue?.() !== false
+    );
+
+    if (nativeLlActive) {
+      fallbackCatchupActive = false;
+      const smoothedMs = engine?.liveBuffer?.smoothed$?.getValue?.();
+      const currentBufMs = typeof smoothedMs === 'number'
+        ? smoothedMs
+        : (bufAhead !== null ? bufAhead * 1000 : currentTargetOffsetMs);
+
+      ll.maxTargetOffset = currentTargetOffsetMs;
+      ll.maxTargetOffsetDeviation = TARGET_OFFSET_DEVIATION_MS;
+      // Асимметричная скорость: при догоне ускоряем бодрее (1.10x–1.15x),
+      // а при нехватке буфера позволяем замедляться только мягко (0.95x).
+      if (currentBufMs > currentTargetOffsetMs) {
+        ll.playbackCatchupSpeedup = lag > 5 ? CATCHUP_SPEEDUP_FAST : CATCHUP_SPEEDUP_NORMAL;
+      } else {
+        ll.playbackCatchupSpeedup = CATCHUP_SLOWDOWN;
+      }
+      return;
+    }
+
+    // 3) Фоллбэк для стримов без активного DASH_LIVE_CMAF low-latency (обычный DASH/HLS).
+    const minSafeBufS = Math.max(1.8, currentTargetOffsetMs / 1000);
+    if (video.readyState < 3 || bufAhead === null) {
+      if (fallbackCatchupActive) {
+        video.playbackRate = 1.0;
+        fallbackCatchupActive = false;
+      }
+      return;
+    }
+
+    if (!fallbackCatchupActive) {
+      if (lag > FALLBACK_ENGAGE_LAG_S && bufAhead > minSafeBufS + 0.5) {
+        video.playbackRate = lag > 7 ? 1.15 : 1.10;
+        fallbackCatchupActive = true;
+      }
+    } else {
+      if (lag <= FALLBACK_TARGET_LAG_S || bufAhead <= minSafeBufS) {
+        video.playbackRate = 1.0;
+        fallbackCatchupActive = false;
+      } else {
+        const desiredRate = lag > 7 ? 1.15 : 1.10;
+        if (Math.abs(video.playbackRate - desiredRate) > 0.01) {
+          video.playbackRate = desiredRate;
+        }
+      }
+    }
+  }
+
+  function getLag(api, video) {
     try {
       if (api && api.info.liveLatency$) {
-        // Пока плеер не отдал первое значение (стрим ещё грузится/буферизует),
-        // getValue() возвращает undefined, а не null - его нельзя отдавать как есть,
-        // иначе updateLoop упадёт на lag.toFixed(1) и даже выбор качества не выполнится.
         const val = api.info.liveLatency$.getValue();
         if (typeof val === 'number' && !Number.isNaN(val) && val >= 0) return val;
       }
     } catch (e) {}
-    const video = findDeep(document, 'video');
     if (video && video.seekable && video.seekable.length) {
       return Math.max(0, video.seekable.end(video.seekable.length - 1) - video.currentTime);
     }
     return null;
   }
 
+  function formatRate(rate) {
+    if (typeof rate !== 'number' || Number.isNaN(rate)) return '';
+    const rounded = Math.round(rate * 100) / 100;
+    if (Math.abs(rounded - Math.round(rounded * 10) / 10) < 0.001) {
+      return `${rounded.toFixed(1)}x`;
+    }
+    return `${rounded.toFixed(2)}x`;
+  }
+
   // Плеер прячет свою нижнюю панель управления, добавляя ей класс controls-hidden
   // после нескольких секунд бездействия курсора - синхронизируем с этим floating-бейдж.
-  // Ссылку кэшируем, т.к. эта проверка дёргается на каждое движение мыши, а полный
-  // обход (в т.ч. вложенных shadow DOM) на каждый mousemove был бы расточительным.
   let cachedControlsWrapper = null;
   function getControlsWrapper() {
     if (cachedControlsWrapper && cachedControlsWrapper.isConnected) return cachedControlsWrapper;
@@ -206,17 +524,21 @@
   function buildBadge() {
     const el = document.createElement('div');
     el.id = PANEL_ID;
-    el.title = 'Клик - мягкий перезапуск стрима (сброс к актуальному лайву)';
+    el.title = 'ЛКМ — мягкий ресинк к лайву | ПКМ — вкл/выкл автодогон и авторелоад';
     el.innerHTML = `
       <span class="vklm-dot"></span>
       <span class="vklm-label">—</span>
+      <span class="vklm-rate"></span>
       <span class="vklm-icon">⟳</span>
     `;
     el.addEventListener('click', () => {
-      softReload();
-      el.classList.remove('vklm-pulse');
-      void el.offsetWidth;
-      el.classList.add('vklm-pulse');
+      softReload(true);
+    });
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      autoEnabled = !autoEnabled;
+      saveAutoEnabled(autoEnabled);
+      updateLoop();
     });
     return el;
   }
@@ -224,16 +546,11 @@
   function getChatTopBar() {
     const bar = document.querySelector('[class*="StreamChatTopPanel_root_"]');
     if (!bar || !bar.offsetParent) return null;
-    // При сворачивании чата панель не исчезает из DOM, а уезжает за пределы
-    // экрана (translate/left за viewport) - offsetParent на это не реагирует.
     const rect = bar.getBoundingClientRect();
     if (rect.width < 60 || rect.left >= window.innerWidth || rect.right <= 0) return null;
     return bar;
   }
 
-  // У некоторых стримеров сверху видео на всю ширину висит баннер с алертами
-  // (донаты/подписки) - без него достаточно небольшого отступа, а поверх него
-  // бейдж перекрывал бы текст, поэтому ставим его чуть ниже баннера.
   function topOffsetForVideo(videoRect) {
     const banner = document.querySelector('[class*="TopMenu_root_"]');
     if (banner) {
@@ -245,12 +562,6 @@
     return videoRect.top + 10;
   }
 
-  // Встраивает бейдж настоящим ребёнком в шапку чата (перед иконкой участников),
-  // чтобы флекс-контейнер сам расставил отступы вместе с остальными иконками -
-  // никакой ручной математики позиционирования и никакого оверлея поверх плеера.
-  // Если чат закрыт - всплывает над плеером; в fullscreen обычный document.body
-  // не рендерится (браузер рисует только поддерево fullscreen-элемента), поэтому
-  // в этом случае бейдж переезжает внутрь document.fullscreenElement.
   function placeBadge(bar, video) {
     const kind = bar ? 'inline' : 'floating';
     let badge = document.getElementById(PANEL_ID);
@@ -279,8 +590,9 @@
       if (badge.parentElement !== targetParent) targetParent.appendChild(badge);
       if (video) {
         const rect = video.getBoundingClientRect();
+        const width = badge.offsetWidth || 155;
         badge.style.top = `${Math.max(8, topOffsetForVideo(rect))}px`;
-        badge.style.left = `${Math.max(8, rect.right - 140)}px`;
+        badge.style.left = `${Math.max(8, rect.right - width - 12)}px`;
       }
       badge.classList.toggle('vklm-idle-hidden', areControlsHidden());
     }
@@ -291,43 +603,67 @@
   function updateLoop() {
     injectStyles();
     const api = getPlayerApi();
-    // Выбор максимального качества не должен зависеть от того, успел ли посчитаться
-    // лаг - раньше это было в конце функции и пропускалось при любой ошибке/раннем
-    // return выше по коду.
-    if (api) enforceMaxQuality(api);
+    if (api) {
+      if (trackedPlayerEl !== api.el) resetPlayerState(api.el);
+      enforceMaxQuality(api);
+      enforceLowLatencyOnce(api);
+    }
 
-    const lag = getLag(api);
     const video = findDeep(document, 'video');
-    // Шапка чата - обычный DOM-узел вне поддерева fullscreen-элемента. Браузер в
-    // fullscreen рисует поверх всей страницы именно это поддерево (даже там, где
-    // оно само ничего не рисует), поэтому всё, что вставлено в чат, становится
-    // невидимым - принудительно уходим в floating, пока активен fullscreen.
+    if (video) bindVideoListeners(video);
+
+    const lag = getLag(api, video);
+    const bufAhead = getBufferedAhead(video);
     const bar = document.fullscreenElement ? null : getChatTopBar();
 
     if (typeof lag !== 'number' || Number.isNaN(lag)) {
-      // Значения ещё нет (стрим грузится/буферизует) - оставляем уже показанный
-      // бейдж как есть и ждём следующего тика, вместо того чтобы на секунду
-      // прятать его. Прячем только если плеера/видео вообще нет.
       if (!api && !video) {
         document.getElementById(PANEL_ID)?.remove();
       }
       return;
     }
 
+    runSmartCatchup(api, video, lag, bufAhead);
+
     const badge = placeBadge(bar, video);
     const displayLag = lag > LAG_DISPLAY_CAP ? `>${LAG_DISPLAY_CAP}` : lag.toFixed(1);
     badge.querySelector('.vklm-label').textContent = `${displayLag} с`;
-    badge.title = `Лаг стрима: ${lag > LAG_DISPLAY_CAP ? `больше ${LAG_DISPLAY_CAP}` : lag.toFixed(1)} с. Клик - мягкий перезапуск (сброс к актуальному лайву)`;
+
+    const rateEl = badge.querySelector('.vklm-rate');
+    const rate = video ? video.playbackRate : 1.0;
+    rateEl.classList.remove('vklm-rate-fast', 'vklm-rate-slow', 'vklm-rate-off');
+    if (!autoEnabled) {
+      rateEl.textContent = `${formatRate(rate)} (выкл)`;
+      rateEl.classList.add('vklm-rate-off');
+    } else {
+      rateEl.textContent = formatRate(rate);
+      if (rate > 1.01) rateEl.classList.add('vklm-rate-fast');
+      else if (rate < 0.99) rateEl.classList.add('vklm-rate-slow');
+    }
+
+    // После обновления текста пересчитаем позицию в floating-режиме, чтобы ширина была точной.
+    if (badge.dataset.kind === 'floating' && video) {
+      const rect = video.getBoundingClientRect();
+      const width = badge.offsetWidth || 155;
+      badge.style.left = `${Math.max(8, rect.right - width - 12)}px`;
+    }
 
     let color = '#3fd15e';
-    if (lag > LAG_DISPLAY_CAP) color = '#ff4d4f';
+    if (lag > effectiveReloadThresholdS) color = '#ff4d4f';
     else if (lag > 5) color = '#ffb020';
     badge.querySelector('.vklm-dot').style.background = color;
+
+    const bufText = bufAhead !== null ? `${bufAhead.toFixed(1)} с` : '—';
+    const dvrHint = isUserInDvr(api) ? ' [DVR]' : '';
+    const autoStateText = autoEnabled
+      ? `ВКЛ (цель ${(currentTargetOffsetMs / 1000).toFixed(1)} с, релоад >${effectiveReloadThresholdS} с)${dvrHint}`
+      : 'ВЫКЛ';
+    badge.title =
+      `Лаг: ${lag > LAG_DISPLAY_CAP ? `>${LAG_DISPLAY_CAP}` : lag.toFixed(1)} с | ` +
+      `Буфер: ${bufText} | Скорость: ${formatRate(rate)} | Авто: ${autoStateText}\n` +
+      `ЛКМ — мягкий ресинк к лайву | ПКМ — вкл/выкл автодогон и авторелоад`;
   }
 
-  // Лёгкая синхронизация видимости floating-бейджа с курсором - полный updateLoop
-  // (лаг, качество, поиск video/чата) гоняем раз в секунду по таймеру, а тут только
-  // дешёвая проверка класса controls-hidden, троттлинг нужен т.к. mousemove стреляет часто.
   let idleSyncScheduled = false;
   function syncIdleVisibility() {
     const badge = document.getElementById(PANEL_ID);
@@ -344,8 +680,6 @@
   }
 
   document.addEventListener('mousemove', scheduleIdleSync, { passive: true });
-  // При входе/выходе из fullscreen document.body перестаёт (или начинает) рендериться -
-  // сразу переносим бейдж, не дожидаясь следующего тика интервала.
   document.addEventListener('fullscreenchange', updateLoop);
 
   setInterval(updateLoop, 1000);
