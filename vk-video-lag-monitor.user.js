@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VK Video Live - Lag Monitor, Soft Reload, Smart Catch-Up & Max Quality
 // @namespace    https://tampermonkey.net/
-// @version      6.0
+// @version      6.1
 // @description  Индикатор лага и скорости в шапке чата (ЛКМ = мягкий ресинк, ПКМ = вкл/выкл авто), умный автодогон до ~1.8 с через нативный движок VK с защитой от буферизации, авторелоад при лаге >10 с и максимальное качество на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
@@ -562,6 +562,32 @@
     return videoRect.top + 10;
   }
 
+  function positionFloatingBadge(badge, video) {
+    if (!video) return;
+    const rect = video.getBoundingClientRect();
+    const width = badge.offsetWidth || 155;
+    const height = badge.offsetHeight || 30;
+    let top = Math.max(8, topOffsetForVideo(rect));
+    let rightEdge = rect.right - 12;
+
+    // Когда чат свёрнут, в правом верхнем углу видео появляется круглая кнопка
+    // открытия чата (ChatButton_button_*) - сдвигаем бейдж левее неё на 10 px
+    // и выравниваем по вертикальному центру кнопки, чтобы не было наезда.
+    const scope = document.fullscreenElement || document;
+    const chatBtn = scope.querySelector('[class*="ChatButton_button_"]');
+    if (chatBtn) {
+      const btnRect = chatBtn.getBoundingClientRect();
+      const btnVisible = btnRect.width > 0 && btnRect.height > 0 && btnRect.right <= window.innerWidth + 2;
+      if (btnVisible && btnRect.left > rect.left + 100 && top < btnRect.bottom + 4 && top + height > btnRect.top - 4) {
+        rightEdge = Math.min(rightEdge, btnRect.left - 10);
+        top = Math.max(8, Math.round(btnRect.top + (btnRect.height - height) / 2));
+      }
+    }
+
+    badge.style.top = `${top}px`;
+    badge.style.left = `${Math.max(8, rightEdge - width)}px`;
+  }
+
   function placeBadge(bar, video) {
     const kind = bar ? 'inline' : 'floating';
     let badge = document.getElementById(PANEL_ID);
@@ -588,12 +614,7 @@
       const fsEl = document.fullscreenElement;
       const targetParent = fsEl || document.body;
       if (badge.parentElement !== targetParent) targetParent.appendChild(badge);
-      if (video) {
-        const rect = video.getBoundingClientRect();
-        const width = badge.offsetWidth || 155;
-        badge.style.top = `${Math.max(8, topOffsetForVideo(rect))}px`;
-        badge.style.left = `${Math.max(8, rect.right - width - 12)}px`;
-      }
+      positionFloatingBadge(badge, video);
       badge.classList.toggle('vklm-idle-hidden', areControlsHidden());
     }
 
@@ -643,9 +664,7 @@
 
     // После обновления текста пересчитаем позицию в floating-режиме, чтобы ширина была точной.
     if (badge.dataset.kind === 'floating' && video) {
-      const rect = video.getBoundingClientRect();
-      const width = badge.offsetWidth || 155;
-      badge.style.left = `${Math.max(8, rect.right - width - 12)}px`;
+      positionFloatingBadge(badge, video);
     }
 
     let color = '#3fd15e';
