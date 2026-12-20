@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.3
-// @description  Индикатор лага и скорости + панель настроек: умный антилаг до ~1.8 с, авторелоад при >10 с, максимальное качество, inline-таймстампы ЧЧ:ММ:СС и настраиваемый шрифт чата (14 px по умолчанию) на live.vkvideo.ru
+// @version      6.4
+// @description  Индикатор лага и скорости + панель настроек: умный антилаг (цель 4.0 с по умолчанию, до 6.0 с), авторелоад при >10 с, максимальное качество, inline-таймстампы ЧЧ:ММ:СС и настраиваемый шрифт чата (14 px по умолчанию) на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -28,7 +28,8 @@
   const LAG_SANITY_MAX = 3600;
 
   // Параметры умного автодогона:
-  const TARGET_OFFSET_MAX_MS = 4000;
+  const TARGET_OFFSET_MIN_LIMIT_MS = 1400;
+  const TARGET_OFFSET_MAX_MS = 6000;
   const TARGET_OFFSET_DEVIATION_MS = 200;
   const STALL_BUMP_MS = 400;
   const STALL_RELAX_MS = 150;
@@ -48,9 +49,11 @@
   // Максимум записей в кэше таймстампов сообщений чата.
   const CHAT_TS_CACHE_MAX = 2000;
 
+  const SETTINGS_SCHEMA_VERSION = 2;
   const DEFAULT_SETTINGS = {
+    schemaVersion: SETTINGS_SCHEMA_VERSION,
     antiLag: true,
-    targetOffsetMs: 1800,
+    targetOffsetMs: 4000,
     autoReload: true,
     reloadThresholdS: 10,
     maxQuality: true,
@@ -76,7 +79,11 @@
         if (typeof parsed.maxQuality === 'boolean') out.maxQuality = parsed.maxQuality;
         if (typeof parsed.chatTimestamps === 'boolean') out.chatTimestamps = parsed.chatTimestamps;
         if (typeof parsed.customFontEnabled === 'boolean') out.customFontEnabled = parsed.customFontEnabled;
-        out.targetOffsetMs = Math.round(clampNum(parsed.targetOffsetMs, 1400, 3600, out.targetOffsetMs) / 100) * 100;
+        // Миграция дефолта 1.8 с -> 4.0 с со схемы v1 (6.3), если пользователь не менял цель вручную
+        const rawTarget = (parsed.schemaVersion || 1) < 2 && parsed.targetOffsetMs === 1800
+          ? DEFAULT_SETTINGS.targetOffsetMs
+          : parsed.targetOffsetMs;
+        out.targetOffsetMs = Math.round(clampNum(rawTarget, TARGET_OFFSET_MIN_LIMIT_MS, TARGET_OFFSET_MAX_MS, out.targetOffsetMs) / 100) * 100;
         out.reloadThresholdS = Math.round(clampNum(parsed.reloadThresholdS, 6, 30, out.reloadThresholdS));
         out.chatFontSize = Math.round(clampNum(parsed.chatFontSize, 11, 22, out.chatFontSize));
       } else {
@@ -1028,7 +1035,7 @@
         const key = stepBtn.dataset.step;
         const delta = Number(stepBtn.dataset.delta);
         if (key === 'targetOffsetMs') {
-          settings.targetOffsetMs = Math.round(clampNum(settings.targetOffsetMs + delta, 1400, 3600, 1800) / 100) * 100;
+          settings.targetOffsetMs = Math.round(clampNum(settings.targetOffsetMs + delta, TARGET_OFFSET_MIN_LIMIT_MS, TARGET_OFFSET_MAX_MS, DEFAULT_SETTINGS.targetOffsetMs) / 100) * 100;
         } else if (key === 'reloadThresholdS') {
           settings.reloadThresholdS = Math.round(clampNum(settings.reloadThresholdS + delta, 6, 30, 10));
         } else if (key === 'chatFontSize') {
