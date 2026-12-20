@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.4
-// @description  Индикатор лага и скорости + панель настроек: умный антилаг (цель 4.0 с по умолчанию, до 6.0 с), авторелоад при >10 с, максимальное качество, inline-таймстампы ЧЧ:ММ:СС и настраиваемый шрифт чата (14 px по умолчанию) на live.vkvideo.ru
+// @version      6.5
+// @description  Индикатор лага и скорости (1 с / 5 с) + панель настроек: умный антилаг (цель 4.0 с, до 6.0 с), авторелоад при >10 с, максимальное качество, inline-таймстампы ЧЧ:ММ:СС и настраиваемый шрифт чата (14 px) на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -57,6 +57,7 @@
     autoReload: true,
     reloadThresholdS: 10,
     maxQuality: true,
+    lagDisplayIntervalS: 5,
     chatTimestamps: true,
     customFontEnabled: true,
     chatFontSize: 14,
@@ -85,6 +86,7 @@
           : parsed.targetOffsetMs;
         out.targetOffsetMs = Math.round(clampNum(rawTarget, TARGET_OFFSET_MIN_LIMIT_MS, TARGET_OFFSET_MAX_MS, out.targetOffsetMs) / 100) * 100;
         out.reloadThresholdS = Math.round(clampNum(parsed.reloadThresholdS, 6, 30, out.reloadThresholdS));
+        out.lagDisplayIntervalS = parsed.lagDisplayIntervalS === 1 ? 1 : 5;
         out.chatFontSize = Math.round(clampNum(parsed.chatFontSize, 11, 22, out.chatFontSize));
       } else {
         // Плавная миграция со старого ключа v6.0–6.2
@@ -327,6 +329,27 @@
         font-variant-numeric: tabular-nums;
         color: #fff;
         font-weight: 500;
+      }
+      #${MENU_ID} .vkle-seg {
+        display: inline-flex;
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.08);
+        padding: 2px;
+        gap: 2px;
+      }
+      #${MENU_ID} .vkle-seg-btn {
+        border: none;
+        background: transparent;
+        color: rgba(255, 255, 255, 0.65);
+        font-size: 11px;
+        padding: 3px 8px;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+      #${MENU_ID} .vkle-seg-btn.vkle-seg-active {
+        background: #3d8bfd;
+        color: #fff;
+        font-weight: 600;
       }
       #${MENU_ID} .vkle-status {
         margin-top: 8px;
@@ -594,6 +617,9 @@
   let pendingReloadCheckAt = 0;
   let fallbackCatchupActive = false;
   let lastStatusInfo = { bufAhead: null, mode: '—' };
+  let displayedLag = null;
+  let lastLagDisplayAt = 0;
+  let lagWindowSamples = [];
 
   let trackedVideoEl = null;
   function bindVideoListeners(video) {
@@ -626,6 +652,9 @@
     consecutiveHighReloads = 0;
     pendingReloadCheckAt = 0;
     fallbackCatchupActive = false;
+    displayedLag = null;
+    lastLagDisplayAt = 0;
+    lagWindowSamples = [];
   }
 
   function enforceMaxQuality(api) {
@@ -717,6 +746,8 @@
     const now = Date.now();
     lastReloadAt = now;
     highLagStreak = 0;
+    lastLagDisplayAt = 0;
+    lagWindowSamples = [];
     if (isManual) {
       effectiveReloadThresholdS = settings.reloadThresholdS;
       consecutiveHighReloads = 0;
@@ -966,6 +997,14 @@
         <button type="button" class="vkle-switch" data-key="maxQuality" role="switch" aria-checked="${settings.maxQuality}"></button>
       </div>
 
+      <div class="vkle-row">
+        <span>Обновление таймера</span>
+        <div class="vkle-seg">
+          <button type="button" class="vkle-seg-btn ${settings.lagDisplayIntervalS === 1 ? 'vkle-seg-active' : ''}" data-seg="lagDisplayIntervalS" data-val="1">1 с</button>
+          <button type="button" class="vkle-seg-btn ${settings.lagDisplayIntervalS === 5 ? 'vkle-seg-active' : ''}" data-seg="lagDisplayIntervalS" data-val="5">5 с</button>
+        </div>
+      </div>
+
       <div class="vkle-sep"></div>
 
       <div class="vkle-row">
@@ -1003,6 +1042,10 @@
     }
     if (changedKey === 'antiLag' && settings.antiLag) {
       lowLatencyEnforcedForEl = null;
+    }
+    if (changedKey === 'lagDisplayIntervalS' || changedKey === 'reset') {
+      lastLagDisplayAt = 0;
+      lagWindowSamples = [];
     }
     saveSettings();
     applyDocumentSettings();
@@ -1042,6 +1085,16 @@
           settings.chatFontSize = Math.round(clampNum(settings.chatFontSize + delta, 11, 22, 14));
         }
         onSettingsChanged(key);
+        return;
+      }
+      const segBtn = e.target.closest('.vkle-seg-btn');
+      if (segBtn) {
+        const key = segBtn.dataset.seg;
+        const val = Number(segBtn.dataset.val);
+        if (key === 'lagDisplayIntervalS' && (val === 1 || val === 5)) {
+          settings.lagDisplayIntervalS = val;
+          onSettingsChanged(key);
+        }
         return;
       }
       if (e.target.closest('[data-action="reset"]')) {
@@ -1220,7 +1273,29 @@
     runSmartCatchup(api, video, lag, bufAhead);
 
     const badge = placeBadge(bar, video);
-    const displayLag = lag > LAG_DISPLAY_CAP ? `>${LAG_DISPLAY_CAP}` : lag.toFixed(1);
+
+    // Внутренние расчёты (антилаг, авторелоад) всегда идут каждую секунду,
+    // а отображаемое число в бейдже обновляем раз в 1 с или усредняем за 5 с,
+    // чтобы не мельтешила «пила» от прихода DASH-чанков и колебаний RTT.
+    const now = Date.now();
+    const displayIntervalMs = settings.lagDisplayIntervalS * 1000;
+    if (lag <= LAG_DISPLAY_CAP) {
+      lagWindowSamples.push(lag);
+      if (lagWindowSamples.length > 5) lagWindowSamples.shift();
+    }
+    if (displayedLag === null || displayIntervalMs <= 1000 || now - lastLagDisplayAt >= displayIntervalMs) {
+      if (displayIntervalMs > 1000 && lagWindowSamples.length >= 2 && lag <= LAG_DISPLAY_CAP) {
+        const sum = lagWindowSamples.reduce((a, b) => a + b, 0);
+        displayedLag = sum / lagWindowSamples.length;
+      } else {
+        displayedLag = lag;
+      }
+      lastLagDisplayAt = now;
+      lagWindowSamples = [];
+    }
+
+    const shownLag = displayedLag;
+    const displayLag = shownLag > LAG_DISPLAY_CAP ? `>${LAG_DISPLAY_CAP}` : shownLag.toFixed(1);
     badge.querySelector('.vklm-label').textContent = `${displayLag} с`;
 
     const rateEl = badge.querySelector('.vklm-rate');
@@ -1250,8 +1325,8 @@
     }
 
     let color = '#3fd15e';
-    if (lag > effectiveReloadThresholdS) color = '#ff4d4f';
-    else if (lag > 5) color = '#ffb020';
+    if (shownLag > effectiveReloadThresholdS) color = '#ff4d4f';
+    else if (shownLag > 5) color = '#ffb020';
     badge.querySelector('.vklm-dot').style.background = color;
 
     const bufText = bufAhead !== null ? `${bufAhead.toFixed(1)} с` : '—';
