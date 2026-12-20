@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         VK Video Live - Lag Monitor, Soft Reload, Smart Catch-Up & Max Quality
+// @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.1
-// @description  Индикатор лага и скорости в шапке чата (ЛКМ = мягкий ресинк, ПКМ = вкл/выкл авто), умный автодогон до ~1.8 с через нативный движок VK с защитой от буферизации, авторелоад при лаге >10 с и максимальное качество на live.vkvideo.ru
+// @version      6.2
+// @description  Индикатор лага и скорости в шапке чата (ЛКМ = мягкий ресинк, ПКМ = вкл/выкл авто), умный автодогон до ~1.8 с через нативный движок VK, авторелоад при лаге >10 с, максимальное качество и таймстампы ЧЧ:ММ:СС в чате на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -49,6 +49,9 @@
   const AUTO_RELOAD_BASE_LAG_S = 10;
   const AUTO_RELOAD_CONFIRM_TICKS = 3; // 3 сек подряд выше порога (отсекаем разовые скачки)
   const AUTO_RELOAD_COOLDOWN_MS = 15000;
+
+  // Максимум записей в кэше таймстампов сообщений чата.
+  const CHAT_TS_CACHE_MAX = 2000;
 
   let autoEnabled = loadAutoEnabled();
 
@@ -136,6 +139,29 @@
         from { transform: rotate(0deg); }
         to { transform: rotate(360deg); }
       }
+
+      /* Таймстампы ЧЧ:ММ:СС в сообщениях чата */
+      [data-test-id="ChatMessage:root"] [class*="ChatMessage_message_"] {
+        display: flex !important;
+        align-items: baseline;
+      }
+      [data-test-id="ChatMessage:root"] [class*="ChatMessage_publishTime_"] {
+        display: none !important;
+      }
+      [data-test-id="ChatMessage:root"] [data-role="messageMainContent"] {
+        min-width: 0;
+        flex: 1;
+      }
+      .vklm-chat-ts {
+        flex: none;
+        margin-right: 6px;
+        font-size: 0.85em;
+        line-height: 1.3;
+        color: var(--vkui--color_text_secondary, rgba(160, 160, 175, 0.72));
+        font-variant-numeric: tabular-nums;
+        user-select: none;
+        white-space: nowrap;
+      }
     `;
     document.head.appendChild(style);
   }
@@ -152,6 +178,172 @@
       }
     }
     return null;
+  }
+
+  // --- Таймстампы чата (00:24:30) ---
+  const TS_FIELD_NAMES = [
+    'createdAt', 'created_at', 'publishTime', 'publish_time',
+    'timestamp', 'sentAt', 'sent_at', 'time', 'date',
+  ];
+  const chatTimeCache = new Map();
+  let observedChatContainer = null;
+  let chatObserver = null;
+
+  function formatTimestamp(date) {
+    const hh = String(date.getHours()).padStart(2, '0');
+    const mm = String(date.getMinutes()).padStart(2, '0');
+    const ss = String(date.getSeconds()).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+  }
+
+  function parsePossibleTimestamp(val) {
+    if (val == null) return null;
+    if (val instanceof Date) {
+      return Number.isNaN(val.getTime()) ? null : val;
+    }
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      if (val > 1e12 && val < 1e13) return new Date(val);
+      if (val > 1e9 && val < 1e10) return new Date(val * 1000);
+      return null;
+    }
+    if (typeof val === 'string' && val.length >= 10) {
+      if (/^\d{10,13}$/.test(val)) return parsePossibleTimestamp(Number(val));
+      const parsed = Date.parse(val);
+      if (!Number.isNaN(parsed) && parsed > 1e12) return new Date(parsed);
+    }
+    return null;
+  }
+
+  function findTimestampInObject(obj, depth) {
+    if (!obj || typeof obj !== 'object' || depth > 2) return null;
+    for (const key of TS_FIELD_NAMES) {
+      if (key in obj) {
+        const dt = parsePossibleTimestamp(obj[key]);
+        if (dt) return dt;
+      }
+    }
+    if (depth < 2) {
+      for (const nestedKey of ['message', 'item', 'data', 'payload', 'chatMessage']) {
+        if (obj[nestedKey] && typeof obj[nestedKey] === 'object') {
+          const dt = findTimestampInObject(obj[nestedKey], depth + 1);
+          if (dt) return dt;
+        }
+      }
+    }
+    return null;
+  }
+
+  // Пытаемся достать точное серверное время сообщения из React Fiber (чтобы даже
+  // загруженная история чата показывала реальные ЧЧ:ММ:СС, а не время открытия вкладки).
+  function extractMessageDate(msgEl) {
+    try {
+      const keys = Object.keys(msgEl);
+      const fiberKey = keys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+      if (fiberKey) {
+        let fiber = msgEl[fiberKey];
+        for (let i = 0; i < 8 && fiber; i++) {
+          const dt = findTimestampInObject(fiber.memoizedProps, 0);
+          if (dt) return dt;
+          fiber = fiber.return;
+        }
+      }
+      const propsKey = keys.find((k) => k.startsWith('__reactProps$'));
+      if (propsKey) {
+        const dt = findTimestampInObject(msgEl[propsKey], 0);
+        if (dt) return dt;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function getMessageTimestampText(msgEl) {
+    const msgId = msgEl.getAttribute('data-message-id');
+    if (msgId && chatTimeCache.has(msgId)) {
+      return chatTimeCache.get(msgId);
+    }
+
+    let text = null;
+    const realDate = extractMessageDate(msgEl);
+    if (realDate) {
+      text = formatTimestamp(realDate);
+    } else {
+      const now = new Date();
+      const nowText = formatTimestamp(now);
+      // Если в DOM уже есть нативное время VK (ЧЧ:ММ) и оно отличается от текущего
+      // (старое сообщение из истории при недоступном React Fiber), не подменяем его текущим временем.
+      const nativeEl = msgEl.querySelector('[class*="ChatMessage_publishTime_"]');
+      const nativeText = nativeEl ? nativeEl.textContent.trim() : '';
+      if (/^\d{2}:\d{2}$/.test(nativeText) && nativeText !== nowText.slice(0, 5)) {
+        text = `${nativeText}:00`;
+      } else {
+        text = nowText;
+      }
+    }
+
+    if (msgId) {
+      if (chatTimeCache.size >= CHAT_TS_CACHE_MAX) {
+        const oldestKey = chatTimeCache.keys().next().value;
+        chatTimeCache.delete(oldestKey);
+      }
+      chatTimeCache.set(msgId, text);
+    }
+    return text;
+  }
+
+  function stampMessage(msgEl) {
+    if (!msgEl || msgEl.nodeType !== 1) return;
+    const msgBody = msgEl.querySelector('[class*="ChatMessage_message_"]');
+    if (!msgBody || msgBody.querySelector('.vklm-chat-ts')) return;
+    const mainContent = msgBody.querySelector('[data-role="messageMainContent"]');
+    if (!mainContent) return;
+
+    const tsEl = document.createElement('span');
+    tsEl.className = 'vklm-chat-ts';
+    tsEl.textContent = getMessageTimestampText(msgEl);
+    msgBody.insertBefore(tsEl, mainContent);
+  }
+
+  function stampAllMessages(root) {
+    if (!root) return;
+    const list = root.querySelectorAll('[data-test-id="ChatMessage:root"]');
+    for (const msg of list) stampMessage(msg);
+  }
+
+  function ensureChatObserver() {
+    const container = document.querySelector('[data-test-id="chatContainer"]');
+    if (!container) {
+      if (chatObserver) {
+        chatObserver.disconnect();
+        chatObserver = null;
+        observedChatContainer = null;
+      }
+      return;
+    }
+    if (container === observedChatContainer) return;
+
+    if (chatObserver) chatObserver.disconnect();
+    observedChatContainer = container;
+    stampAllMessages(container);
+
+    chatObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const node of m.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          if (node.classList && node.classList.contains('vklm-chat-ts')) continue;
+          if (node.matches && node.matches('[data-test-id="ChatMessage:root"]')) {
+            stampMessage(node);
+          } else {
+            const parentMsg = node.closest ? node.closest('[data-test-id="ChatMessage:root"]') : null;
+            if (parentMsg) {
+              stampMessage(parentMsg);
+            } else if (node.querySelectorAll) {
+              stampAllMessages(node);
+            }
+          }
+        }
+      }
+    });
+    chatObserver.observe(container, { childList: true, subtree: true });
   }
 
   // <vk-video-player> хранит реактивный стор плеера (RxJS-подобные *$ поля,
@@ -623,6 +815,8 @@
 
   function updateLoop() {
     injectStyles();
+    ensureChatObserver();
+
     const api = getPlayerApi();
     if (api) {
       if (trackedPlayerEl !== api.el) resetPlayerState(api.el);
