@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.8
-// @description  VK Video Live Enhancer: антилаг (4.0 с), авторелоад (>10 с), выбор качества, постримовый компрессор звука, авто-сбор баллов, inline-таймстампы ЧЧ:ММ:СС, шрифт 14 px, фильтр шума и зебра чата на live.vkvideo.ru
+// @version      6.9
+// @description  VK Video Live Enhancer: иерархическое меню настроек, антилаг (4.0 с), авторелоад (>10 с), выбор качества, постримовый компрессор, авто-сбор баллов, inline-таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и гранулярный фильтр шума чата на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -65,7 +65,7 @@
   ];
   const VALID_QUALITY_VALUES = new Set(QUALITY_OPTIONS.map((o) => o.value));
 
-  const SETTINGS_SCHEMA_VERSION = 4;
+  const SETTINGS_SCHEMA_VERSION = 5;
   const DEFAULT_SETTINGS = {
     schemaVersion: SETTINGS_SCHEMA_VERSION,
     antiLag: true,
@@ -78,8 +78,12 @@
     chatTimestamps: true,
     customFontEnabled: true,
     chatFontSize: 14,
-    hideChatNoise: false,
     chatZebra: true,
+    hideNoiseMaster: true,
+    hideWelcome: true,
+    hideNewMember: true,
+    hidePinned: false,
+    hideMarkedHeader: false,
   };
 
   function clampNum(val, min, max, fallback) {
@@ -94,24 +98,35 @@
       const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
+        const schema = parsed.schemaVersion || 1;
         if (typeof parsed.antiLag === 'boolean') out.antiLag = parsed.antiLag;
         if (typeof parsed.autoReload === 'boolean') out.autoReload = parsed.autoReload;
         if (typeof parsed.preferredQuality === 'string' && VALID_QUALITY_VALUES.has(parsed.preferredQuality)) {
           out.preferredQuality = parsed.preferredQuality;
         } else if (typeof parsed.maxQuality === 'boolean') {
-          // Миграция с булева maxQuality (v6.3–6.5)
           out.preferredQuality = parsed.maxQuality ? 'max' : 'auto';
         }
         if (typeof parsed.autoClaimPoints === 'boolean') out.autoClaimPoints = parsed.autoClaimPoints;
         if (typeof parsed.chatTimestamps === 'boolean') out.chatTimestamps = parsed.chatTimestamps;
         if (typeof parsed.customFontEnabled === 'boolean') out.customFontEnabled = parsed.customFontEnabled;
-        if (typeof parsed.hideChatNoise === 'boolean') out.hideChatNoise = parsed.hideChatNoise;
         if (typeof parsed.chatZebra === 'boolean') {
-          // Миграция дефолта зебры false -> true со схемы < 4 (v6.7)
-          out.chatZebra = (parsed.schemaVersion || 1) < 4 && parsed.chatZebra === false ? true : parsed.chatZebra;
+          out.chatZebra = schema < 4 && parsed.chatZebra === false ? true : parsed.chatZebra;
+        }
+        if (schema >= 5) {
+          if (typeof parsed.hideNoiseMaster === 'boolean') out.hideNoiseMaster = parsed.hideNoiseMaster;
+          if (typeof parsed.hideWelcome === 'boolean') out.hideWelcome = parsed.hideWelcome;
+          if (typeof parsed.hideNewMember === 'boolean') out.hideNewMember = parsed.hideNewMember;
+          if (typeof parsed.hidePinned === 'boolean') out.hidePinned = parsed.hidePinned;
+          if (typeof parsed.hideMarkedHeader === 'boolean') out.hideMarkedHeader = parsed.hideMarkedHeader;
+        } else if (parsed.hideChatNoise === true) {
+          // Миграция с общего hideChatNoise (v6.7–6.8): если был включён, сохраняем все 3 пункта
+          out.hideNoiseMaster = true;
+          out.hideWelcome = true;
+          out.hideNewMember = true;
+          out.hidePinned = true;
         }
         // Миграция дефолта 1.8 с -> 4.0 с со схемы v1 (6.3), если пользователь не менял цель вручную
-        const rawTarget = (parsed.schemaVersion || 1) < 2 && parsed.targetOffsetMs === 1800
+        const rawTarget = schema < 2 && parsed.targetOffsetMs === 1800
           ? DEFAULT_SETTINGS.targetOffsetMs
           : parsed.targetOffsetMs;
         out.targetOffsetMs = Math.round(clampNum(rawTarget, TARGET_OFFSET_MIN_LIMIT_MS, TARGET_OFFSET_MAX_MS, out.targetOffsetMs) / 100) * 100;
@@ -119,7 +134,6 @@
         out.lagDisplayIntervalS = parsed.lagDisplayIntervalS === 1 ? 1 : 5;
         out.chatFontSize = Math.round(clampNum(parsed.chatFontSize, 11, 22, out.chatFontSize));
       } else {
-        // Плавная миграция со старого ключа v6.0–6.2
         const legacy = localStorage.getItem(LEGACY_AUTO_KEY);
         if (legacy === '0') {
           out.antiLag = false;
@@ -189,10 +203,14 @@
 
   function applyDocumentSettings() {
     const root = document.documentElement;
+    const noiseOn = !!settings.hideNoiseMaster;
     root.classList.toggle('vklm-ts-enabled', !!settings.chatTimestamps);
     root.classList.toggle('vklm-custom-font', !!settings.customFontEnabled);
-    root.classList.toggle('vklm-hide-noise', !!settings.hideChatNoise);
     root.classList.toggle('vklm-chat-zebra', !!settings.chatZebra);
+    root.classList.toggle('vklm-hide-welcome', noiseOn && !!settings.hideWelcome);
+    root.classList.toggle('vklm-hide-new-member', noiseOn && !!settings.hideNewMember);
+    root.classList.toggle('vklm-hide-pinned', noiseOn && !!settings.hidePinned);
+    root.classList.toggle('vklm-hide-marked-header', noiseOn && !!settings.hideMarkedHeader);
     root.style.setProperty('--vklm-chat-font-size', `${settings.chatFontSize}px`);
   }
 
@@ -332,6 +350,27 @@
         color: #fff;
         background: rgba(255, 255, 255, 0.08);
       }
+      #${MENU_ID} .vkle-section-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 4px 2px;
+        margin-top: 2px;
+        cursor: pointer;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: rgba(255, 255, 255, 0.52);
+        border-radius: 4px;
+      }
+      #${MENU_ID} .vkle-section-head:hover {
+        color: rgba(255, 255, 255, 0.85);
+        background: rgba(255, 255, 255, 0.04);
+      }
+      #${MENU_ID} .vkle-section-body {
+        padding: 2px 0 4px 0;
+      }
       #${MENU_ID} .vkle-row {
         display: flex;
         align-items: center;
@@ -339,14 +378,50 @@
         gap: 10px;
         padding: 5px 0;
       }
+      #${MENU_ID} .vkle-group-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        cursor: pointer;
+        flex: 1;
+        min-width: 0;
+      }
+      #${MENU_ID} .vkle-group-toggle:hover {
+        color: #fff;
+      }
+      #${MENU_ID} .vkle-caret {
+        display: inline-block;
+        width: 11px;
+        font-size: 10px;
+        opacity: 0.65;
+        text-align: center;
+        flex: none;
+      }
+      #${MENU_ID} .vkle-count {
+        font-size: 10px;
+        padding: 1px 5px;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.1);
+        color: rgba(255, 255, 255, 0.72);
+        font-variant-numeric: tabular-nums;
+      }
+      #${MENU_ID} .vkle-tree {
+        margin: 1px 0 4px 5px;
+        padding-left: 10px;
+        border-left: 1px solid rgba(255, 255, 255, 0.12);
+      }
+      #${MENU_ID} .vkle-tree.vkle-disabled {
+        opacity: 0.42;
+        pointer-events: none;
+      }
       #${MENU_ID} .vkle-subrow {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 10px;
-        padding: 2px 0 6px 8px;
+        padding: 3px 0;
         font-size: 12px;
-        color: rgba(255, 255, 255, 0.68);
+        color: rgba(255, 255, 255, 0.75);
       }
       #${MENU_ID} .vkle-subrow.vkle-disabled {
         opacity: 0.4;
@@ -496,11 +571,18 @@
         line-height: 1.4 !important;
       }
 
-      /* Скрытие лишнего шума в чате (системные приветствия, закрепы/прогнозы, плашки новых участников) */
-      html.vklm-hide-noise [data-test-id="chatContainer"] [class*="ChatSystemMessage_root_"],
-      html.vklm-hide-noise [data-test-id="chatContainer"] [class*="MessagesList_infoMessage_"],
-      html.vklm-hide-noise [data-test-id="chatContainer"] [class*="ChatPinned_root_"],
-      html.vklm-hide-noise [data-test-id="chatContainer"] [class*="ChatMessage_newMemberTitle_"] {
+      /* Гранулярный фильтр шума в чате */
+      html.vklm-hide-welcome [data-test-id="chatContainer"] [class*="ChatSystemMessage_root_"],
+      html.vklm-hide-welcome [data-test-id="chatContainer"] [class*="MessagesList_infoMessage_"] {
+        display: none !important;
+      }
+      html.vklm-hide-new-member [data-test-id="chatContainer"] [class*="ChatMessage_newMemberTitle_"] {
+        display: none !important;
+      }
+      html.vklm-hide-pinned [data-test-id="chatContainer"] [class*="ChatPinned_root_"] {
+        display: none !important;
+      }
+      html.vklm-hide-marked-header [data-test-id="chatContainer"] [class*="ChatMessage_markedMessage_"] {
         display: none !important;
       }
 
@@ -1280,7 +1362,13 @@
     return `${rounded.toFixed(2)}x`;
   }
 
-  // --- Поповер настроек ---
+  // --- Поповер настроек (иерархическое меню) ---
+  const uiExpanded = {
+    player: true,
+    chat: true,
+    noise: false,
+  };
+
   function isMenuOpen() {
     return !!document.getElementById(MENU_ID);
   }
@@ -1293,8 +1381,8 @@
   function positionSettingsMenu(menu, badge) {
     if (!menu || !badge) return;
     const bRect = badge.getBoundingClientRect();
-    const mWidth = menu.offsetWidth || 276;
-    const mHeight = menu.offsetHeight || 280;
+    const mWidth = menu.offsetWidth || 284;
+    const mHeight = menu.offsetHeight || 320;
     let left = bRect.right - mWidth;
     if (left < 8) left = 8;
     if (left + mWidth > window.innerWidth - 8) left = Math.max(8, window.innerWidth - mWidth - 8);
@@ -1313,93 +1401,152 @@
     const compEnabled = isCompressorEnabledForCurrentChannel();
     const compLabel = chKey ? `Компрессор (${chKey})` : 'Компрессор звука';
     const bonusSuffix = claimedBonusesCount > 0 ? ` · Бонусов: ${claimedBonusesCount}` : '';
+    const noiseActiveCount = [
+      settings.hideWelcome,
+      settings.hideNewMember,
+      settings.hidePinned,
+      settings.hideMarkedHeader,
+    ].filter(Boolean).length;
     const qualityOptsHtml = QUALITY_OPTIONS.map(
       (opt) => `<option value="${opt.value}"${settings.preferredQuality === opt.value ? ' selected' : ''}>${opt.label}</option>`
     ).join('');
+
     menu.innerHTML = `
       <div class="vkle-header">
         <span class="vkle-title">VK Video Live Enhancer</span>
         <button type="button" class="vkle-reset" data-action="reset" title="Сбросить настройки по умолчанию">Сброс</button>
       </div>
 
-      <div class="vkle-row">
-        <span>Умный антилаг</span>
-        <button type="button" class="vkle-switch" data-key="antiLag" role="switch" aria-checked="${settings.antiLag}"></button>
+      <div class="vkle-section-head" data-collapse="player">
+        <span>Плеер</span>
+        <span class="vkle-caret">${uiExpanded.player ? '▾' : '▸'}</span>
       </div>
-      <div class="vkle-subrow ${settings.antiLag ? '' : 'vkle-disabled'}">
-        <span>Целевой буфер</span>
-        <div class="vkle-stepper">
-          <button type="button" class="vkle-step-btn" data-step="targetOffsetMs" data-delta="-200">−</button>
-          <span class="vkle-step-val">${(settings.targetOffsetMs / 1000).toFixed(1)} с</span>
-          <button type="button" class="vkle-step-btn" data-step="targetOffsetMs" data-delta="200">+</button>
+      ${uiExpanded.player ? `
+        <div class="vkle-section-body">
+          <div class="vkle-row">
+            <span>Умный антилаг</span>
+            <button type="button" class="vkle-switch" data-key="antiLag" role="switch" aria-checked="${settings.antiLag}"></button>
+          </div>
+          ${settings.antiLag ? `
+            <div class="vkle-tree">
+              <div class="vkle-subrow">
+                <span>Целевой буфер</span>
+                <div class="vkle-stepper">
+                  <button type="button" class="vkle-step-btn" data-step="targetOffsetMs" data-delta="-200">−</button>
+                  <span class="vkle-step-val">${(settings.targetOffsetMs / 1000).toFixed(1)} с</span>
+                  <button type="button" class="vkle-step-btn" data-step="targetOffsetMs" data-delta="200">+</button>
+                </div>
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="vkle-row">
+            <span>Авторелоад при лаге</span>
+            <button type="button" class="vkle-switch" data-key="autoReload" role="switch" aria-checked="${settings.autoReload}"></button>
+          </div>
+          ${settings.autoReload ? `
+            <div class="vkle-tree">
+              <div class="vkle-subrow">
+                <span>Порог релоада</span>
+                <div class="vkle-stepper">
+                  <button type="button" class="vkle-step-btn" data-step="reloadThresholdS" data-delta="-2">−</button>
+                  <span class="vkle-step-val">${settings.reloadThresholdS} с</span>
+                  <button type="button" class="vkle-step-btn" data-step="reloadThresholdS" data-delta="2">+</button>
+                </div>
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="vkle-row">
+            <span>Качество видео</span>
+            <select class="vkle-select" data-select="preferredQuality">${qualityOptsHtml}</select>
+          </div>
+
+          <div class="vkle-row">
+            <span>Обновление таймера</span>
+            <div class="vkle-seg">
+              <button type="button" class="vkle-seg-btn ${settings.lagDisplayIntervalS === 1 ? 'vkle-seg-active' : ''}" data-seg="lagDisplayIntervalS" data-val="1">1 с</button>
+              <button type="button" class="vkle-seg-btn ${settings.lagDisplayIntervalS === 5 ? 'vkle-seg-active' : ''}" data-seg="lagDisplayIntervalS" data-val="5">5 с</button>
+            </div>
+          </div>
+
+          <div class="vkle-row">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="Выравнивание громкости через Web Audio API (сохраняется отдельно для каждого канала)">${compLabel}</span>
+            <button type="button" class="vkle-switch" data-channel-key="compressor" role="switch" aria-checked="${compEnabled}"></button>
+          </div>
         </div>
-      </div>
-
-      <div class="vkle-row">
-        <span>Авторелоад при лаге</span>
-        <button type="button" class="vkle-switch" data-key="autoReload" role="switch" aria-checked="${settings.autoReload}"></button>
-      </div>
-      <div class="vkle-subrow ${settings.autoReload ? '' : 'vkle-disabled'}">
-        <span>Порог релоада</span>
-        <div class="vkle-stepper">
-          <button type="button" class="vkle-step-btn" data-step="reloadThresholdS" data-delta="-2">−</button>
-          <span class="vkle-step-val">${settings.reloadThresholdS} с</span>
-          <button type="button" class="vkle-step-btn" data-step="reloadThresholdS" data-delta="2">+</button>
-        </div>
-      </div>
-
-      <div class="vkle-row">
-        <span>Качество видео</span>
-        <select class="vkle-select" data-select="preferredQuality">${qualityOptsHtml}</select>
-      </div>
-
-      <div class="vkle-row">
-        <span>Обновление таймера</span>
-        <div class="vkle-seg">
-          <button type="button" class="vkle-seg-btn ${settings.lagDisplayIntervalS === 1 ? 'vkle-seg-active' : ''}" data-seg="lagDisplayIntervalS" data-val="1">1 с</button>
-          <button type="button" class="vkle-seg-btn ${settings.lagDisplayIntervalS === 5 ? 'vkle-seg-active' : ''}" data-seg="lagDisplayIntervalS" data-val="5">5 с</button>
-        </div>
-      </div>
-
-      <div class="vkle-row">
-        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="Выравнивание громкости через Web Audio API (сохраняется отдельно для каждого канала)">${compLabel}</span>
-        <button type="button" class="vkle-switch" data-channel-key="compressor" role="switch" aria-checked="${compEnabled}"></button>
-      </div>
+      ` : ''}
 
       <div class="vkle-sep"></div>
 
-      <div class="vkle-row">
-        <span>Авто-сбор баллов</span>
-        <button type="button" class="vkle-switch" data-key="autoClaimPoints" role="switch" aria-checked="${settings.autoClaimPoints}"></button>
+      <div class="vkle-section-head" data-collapse="chat">
+        <span>Чат</span>
+        <span class="vkle-caret">${uiExpanded.chat ? '▾' : '▸'}</span>
       </div>
+      ${uiExpanded.chat ? `
+        <div class="vkle-section-body">
+          <div class="vkle-row">
+            <span>Авто-сбор баллов</span>
+            <button type="button" class="vkle-switch" data-key="autoClaimPoints" role="switch" aria-checked="${settings.autoClaimPoints}"></button>
+          </div>
 
-      <div class="vkle-row">
-        <span>Таймстампы чата (ЧЧ:ММ:СС)</span>
-        <button type="button" class="vkle-switch" data-key="chatTimestamps" role="switch" aria-checked="${settings.chatTimestamps}"></button>
-      </div>
+          <div class="vkle-row">
+            <span>Таймстампы (ЧЧ:ММ:СС)</span>
+            <button type="button" class="vkle-switch" data-key="chatTimestamps" role="switch" aria-checked="${settings.chatTimestamps}"></button>
+          </div>
 
-      <div class="vkle-row">
-        <span>Шрифт чата (свой)</span>
-        <button type="button" class="vkle-switch" data-key="customFontEnabled" role="switch" aria-checked="${settings.customFontEnabled}"></button>
-      </div>
-      <div class="vkle-subrow ${settings.customFontEnabled ? '' : 'vkle-disabled'}">
-        <span>Размер шрифта</span>
-        <div class="vkle-stepper">
-          <button type="button" class="vkle-step-btn" data-step="chatFontSize" data-delta="-1">−</button>
-          <span class="vkle-step-val">${settings.chatFontSize} px</span>
-          <button type="button" class="vkle-step-btn" data-step="chatFontSize" data-delta="1">+</button>
+          <div class="vkle-row">
+            <span>Шрифт чата (свой)</span>
+            <button type="button" class="vkle-switch" data-key="customFontEnabled" role="switch" aria-checked="${settings.customFontEnabled}"></button>
+          </div>
+          ${settings.customFontEnabled ? `
+            <div class="vkle-tree">
+              <div class="vkle-subrow">
+                <span>Размер шрифта</span>
+                <div class="vkle-stepper">
+                  <button type="button" class="vkle-step-btn" data-step="chatFontSize" data-delta="-1">−</button>
+                  <span class="vkle-step-val">${settings.chatFontSize} px</span>
+                  <button type="button" class="vkle-step-btn" data-step="chatFontSize" data-delta="1">+</button>
+                </div>
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="vkle-row">
+            <span>Зебра и разделитель</span>
+            <button type="button" class="vkle-switch" data-key="chatZebra" role="switch" aria-checked="${settings.chatZebra}"></button>
+          </div>
+
+          <div class="vkle-row">
+            <span class="vkle-group-toggle" data-collapse="noise">
+              <span class="vkle-caret">${uiExpanded.noise ? '▾' : '▸'}</span>
+              <span>Скрыть лишний шум</span>
+              <span class="vkle-count">${settings.hideNoiseMaster ? noiseActiveCount : 0}/4</span>
+            </span>
+            <button type="button" class="vkle-switch" data-key="hideNoiseMaster" role="switch" aria-checked="${settings.hideNoiseMaster}"></button>
+          </div>
+          ${uiExpanded.noise ? `
+            <div class="vkle-tree ${settings.hideNoiseMaster ? '' : 'vkle-disabled'}">
+              <div class="vkle-subrow">
+                <span>«Добро пожаловать в чат»</span>
+                <button type="button" class="vkle-switch" data-key="hideWelcome" role="switch" aria-checked="${settings.hideWelcome}"></button>
+              </div>
+              <div class="vkle-subrow">
+                <span>Плашка «Новый участник»</span>
+                <button type="button" class="vkle-switch" data-key="hideNewMember" role="switch" aria-checked="${settings.hideNewMember}"></button>
+              </div>
+              <div class="vkle-subrow">
+                <span>Закрепы и прогнозы</span>
+                <button type="button" class="vkle-switch" data-key="hidePinned" role="switch" aria-checked="${settings.hidePinned}"></button>
+              </div>
+              <div class="vkle-subrow">
+                <span>Шапка «Выделенное»</span>
+                <button type="button" class="vkle-switch" data-key="hideMarkedHeader" role="switch" aria-checked="${settings.hideMarkedHeader}"></button>
+              </div>
+            </div>
+          ` : ''}
         </div>
-      </div>
-
-      <div class="vkle-row">
-        <span>Скрыть лишний шум</span>
-        <button type="button" class="vkle-switch" data-key="hideChatNoise" role="switch" aria-checked="${settings.hideChatNoise}"></button>
-      </div>
-
-      <div class="vkle-row">
-        <span>Зебра и разделитель</span>
-        <button type="button" class="vkle-switch" data-key="chatZebra" role="switch" aria-checked="${settings.chatZebra}"></button>
-      </div>
+      ` : ''}
 
       <div class="vkle-status">Буфер: ${bufText} · Цель: ${curTargetText} · ${lastStatusInfo.quality} · ${lastStatusInfo.mode}${bonusSuffix}</div>
     `;
@@ -1422,6 +1569,13 @@
     if (changedKey === 'lagDisplayIntervalS' || changedKey === 'reset') {
       lastLagDisplayAt = 0;
       lagWindowSamples = [];
+    }
+    if (changedKey === 'hideNoiseMaster' && settings.hideNoiseMaster) {
+      // Если включили мастер-фильтр, а все 4 подпункта были выключены — включаем дефолтные 2.
+      if (!settings.hideWelcome && !settings.hideNewMember && !settings.hidePinned && !settings.hideMarkedHeader) {
+        settings.hideWelcome = true;
+        settings.hideNewMember = true;
+      }
     }
     saveSettings();
     applyDocumentSettings();
@@ -1452,6 +1606,16 @@
         const key = sw.dataset.key;
         settings[key] = !settings[key];
         onSettingsChanged(key);
+        return;
+      }
+      const collapseEl = e.target.closest('[data-collapse]');
+      if (collapseEl) {
+        const sec = collapseEl.dataset.collapse;
+        if (sec in uiExpanded) {
+          uiExpanded[sec] = !uiExpanded[sec];
+          renderSettingsMenuContent(menu);
+          positionSettingsMenu(menu, document.getElementById(PANEL_ID));
+        }
         return;
       }
       const stepBtn = e.target.closest('.vkle-step-btn');
