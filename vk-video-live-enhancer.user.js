@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.6
-// @description  Индикатор лага и скорости (1 с / 5 с) + панель настроек: умный антилаг (цель 4.0 с, до 6.0 с), авторелоад при >10 с, выбор качества (макс / 2160p..240p с подбором ближайшего), inline-таймстампы ЧЧ:ММ:СС и настраиваемый шрифт чата (14 px) на live.vkvideo.ru
+// @version      6.7
+// @description  VK Video Live Enhancer: антилаг (4.0 с), авторелоад (>10 с), выбор качества, постримовый компрессор звука, авто-сбор баллов, inline-таймстампы ЧЧ:ММ:СС, шрифт 14 px, фильтр шума и зебра чата на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -16,7 +16,10 @@
   const MENU_ID = 'vk-live-enhancer-menu';
   const STYLE_ID = 'vk-lag-monitor-style';
   const STORAGE_SETTINGS_KEY = 'vkle_settings_v1';
+  const STORAGE_COMPRESSOR_KEY = 'vkle_compressor_channels_v1';
   const LEGACY_AUTO_KEY = 'vklm_auto_enabled';
+  const COMPRESSOR_CHANNELS_MAX = 300;
+  const BONUS_CLAIM_COOLDOWN_MS = 5000;
 
   // Потолок адекватности: выше него лаг всё равно нечитаем для человека (и во
   // время ресинка плеер иногда на мгновение отдаёт в liveLatency$ совсем дикие
@@ -71,9 +74,12 @@
     reloadThresholdS: 10,
     preferredQuality: 'max',
     lagDisplayIntervalS: 5,
+    autoClaimPoints: true,
     chatTimestamps: true,
     customFontEnabled: true,
     chatFontSize: 14,
+    hideChatNoise: false,
+    chatZebra: false,
   };
 
   function clampNum(val, min, max, fallback) {
@@ -96,8 +102,11 @@
           // Миграция с булева maxQuality (v6.3–6.5)
           out.preferredQuality = parsed.maxQuality ? 'max' : 'auto';
         }
+        if (typeof parsed.autoClaimPoints === 'boolean') out.autoClaimPoints = parsed.autoClaimPoints;
         if (typeof parsed.chatTimestamps === 'boolean') out.chatTimestamps = parsed.chatTimestamps;
         if (typeof parsed.customFontEnabled === 'boolean') out.customFontEnabled = parsed.customFontEnabled;
+        if (typeof parsed.hideChatNoise === 'boolean') out.hideChatNoise = parsed.hideChatNoise;
+        if (typeof parsed.chatZebra === 'boolean') out.chatZebra = parsed.chatZebra;
         // Миграция дефолта 1.8 с -> 4.0 с со схемы v1 (6.3), если пользователь не менял цель вручную
         const rawTarget = (parsed.schemaVersion || 1) < 2 && parsed.targetOffsetMs === 1800
           ? DEFAULT_SETTINGS.targetOffsetMs
@@ -124,12 +133,63 @@
     } catch (e) {}
   }
 
+  // Постримовое (per-channel) хранение состояния аудио-компрессора: по умолчанию выключен.
+  function getChannelKey() {
+    const seg = (location.pathname || '').split('/').filter(Boolean)[0];
+    return seg ? seg.toLowerCase() : null;
+  }
+
+  function loadCompressorMap() {
+    try {
+      const raw = localStorage.getItem(STORAGE_COMPRESSOR_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function saveCompressorMap(map) {
+    try {
+      const keys = Object.keys(map);
+      if (keys.length > COMPRESSOR_CHANNELS_MAX) {
+        const trimmed = {};
+        for (const k of keys.slice(keys.length - COMPRESSOR_CHANNELS_MAX)) trimmed[k] = map[k];
+        localStorage.setItem(STORAGE_COMPRESSOR_KEY, JSON.stringify(trimmed));
+      } else {
+        localStorage.setItem(STORAGE_COMPRESSOR_KEY, JSON.stringify(map));
+      }
+    } catch (e) {}
+  }
+
+  let compressorMap = loadCompressorMap();
+
+  function isCompressorEnabledForCurrentChannel() {
+    const ch = getChannelKey();
+    return ch ? !!compressorMap[ch] : false;
+  }
+
+  function setCompressorForCurrentChannel(enabled) {
+    const ch = getChannelKey();
+    if (!ch) return;
+    if (enabled) {
+      delete compressorMap[ch];
+      compressorMap[ch] = true;
+    } else {
+      delete compressorMap[ch];
+    }
+    saveCompressorMap(compressorMap);
+  }
+
   let settings = loadSettings();
 
   function applyDocumentSettings() {
     const root = document.documentElement;
     root.classList.toggle('vklm-ts-enabled', !!settings.chatTimestamps);
     root.classList.toggle('vklm-custom-font', !!settings.customFontEnabled);
+    root.classList.toggle('vklm-hide-noise', !!settings.hideChatNoise);
+    root.classList.toggle('vklm-chat-zebra', !!settings.chatZebra);
     root.style.setProperty('--vklm-chat-font-size', `${settings.chatFontSize}px`);
   }
 
@@ -230,7 +290,9 @@
       #${MENU_ID} {
         position: fixed;
         z-index: 2147483647;
-        width: 276px;
+        width: 284px;
+        max-height: calc(100vh - 24px);
+        overflow-y: auto;
         padding: 12px;
         border-radius: 10px;
         background: #1d1e22;
@@ -430,6 +492,22 @@
         font-size: 0.92em !important;
         line-height: 1.4 !important;
       }
+
+      /* Скрытие лишнего шума в чате (системные приветствия, закрепы/прогнозы, плашки новых участников) */
+      html.vklm-hide-noise [data-test-id="chatContainer"] [class*="ChatSystemMessage_root_"],
+      html.vklm-hide-noise [data-test-id="chatContainer"] [class*="MessagesList_infoMessage_"],
+      html.vklm-hide-noise [data-test-id="chatContainer"] [class*="ChatPinned_root_"],
+      html.vklm-hide-noise [data-test-id="chatContainer"] [class*="ChatMessage_newMemberTitle_"] {
+        display: none !important;
+      }
+
+      /* «Зебра» + тонкий разделитель сообщений чата */
+      html.vklm-chat-zebra [data-test-id="chatContainer"] [class*="ChatBoxBase_root_"] > div > div:has([data-test-id="ChatMessage:root"]) {
+        border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+      }
+      html.vklm-chat-zebra [data-test-id="chatContainer"] [class*="ChatBoxBase_root_"] > div > div:nth-child(even) [data-test-id="ChatMessage:root"] {
+        background: rgba(255, 255, 255, 0.032);
+      }
     `;
     document.head.appendChild(style);
   }
@@ -608,6 +686,160 @@
       }
     });
     chatObserver.observe(container, { childList: true, subtree: true });
+  }
+
+  // --- Аудио-компрессор (Web Audio API, состояние хранится отдельно для каждого канала) ---
+  // Не перехватываем <video>, пока компрессор ни разу не включался — при выключенном
+  // состоянии звук идёт нативно без вмешательства. После первого включения переключаемся
+  // между цепочкой компрессора и чистым bypass (gain = 1.0).
+  const videoAudioGraphs = new WeakMap();
+
+  function getOrCreateAudioGraph(video) {
+    let graph = videoAudioGraphs.get(video);
+    if (graph) return graph;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaElementSource(video);
+
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.value = -24;
+      compressor.knee.value = 18;
+      compressor.ratio.value = 6;
+      compressor.attack.value = 0.005;
+      compressor.release.value = 0.2;
+
+      const makeup = ctx.createGain();
+      makeup.gain.value = 1.6;
+
+      // Мягкий защитный лимитер после makeup-усиления, чтобы не было клиппинга на криках.
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -1.5;
+      limiter.knee.value = 0;
+      limiter.ratio.value = 20;
+      limiter.attack.value = 0.001;
+      limiter.release.value = 0.05;
+
+      const bypass = ctx.createGain();
+      bypass.gain.value = 1.0;
+
+      compressor.connect(makeup);
+      makeup.connect(limiter);
+      limiter.connect(ctx.destination);
+      bypass.connect(ctx.destination);
+
+      graph = { ctx, source, compressor, bypass, active: null };
+      videoAudioGraphs.set(video, graph);
+      return graph;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function syncAudioCompressor(video) {
+    if (!video) return;
+    const enabled = isCompressorEnabledForCurrentChannel();
+    const existing = videoAudioGraphs.get(video);
+    if (!enabled && !existing) return;
+
+    const graph = existing || getOrCreateAudioGraph(video);
+    if (!graph) return;
+    if (graph.ctx.state === 'suspended') {
+      graph.ctx.resume().catch(() => {});
+    }
+    if (graph.active === enabled) return;
+
+    try {
+      graph.source.disconnect();
+    } catch (e) {}
+    if (enabled) {
+      graph.source.connect(graph.compressor);
+    } else {
+      graph.source.connect(graph.bypass);
+    }
+    graph.active = enabled;
+  }
+
+  // --- Авто-сбор баллов канала (сундучки / бонусные дропы в чате) ---
+  let lastBonusClaimAt = 0;
+  let claimedBonusesCount = 0;
+
+  const BONUS_DIRECT_SELECTORS = [
+    '[class*="BonusBox_"] button',
+    'button[class*="BonusBox_"]',
+    '[class*="DropBox_"] button',
+    'button[class*="DropBox_"]',
+    '[class*="PointActions_bonus"]',
+    '[class*="BonusButton_"]',
+    '[class*="ClaimBonus_"]',
+    '[class*="ChannelPointsBonus_"]',
+    '[data-test-id*="bonus" i]',
+    '[data-test-id*="claim" i]',
+    '[data-test-id*="chest" i]',
+  ];
+
+  function isElementVisible(el) {
+    if (!el || el.disabled) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.left < window.innerWidth;
+  }
+
+  function isExcludedBonusButton(el) {
+    if (!el) return true;
+    if (el.closest('[class*="PredictionPopup"], [class*="ChatPinned_"], [class*="DonateButton_"]')) return true;
+    const testId = (el.getAttribute('data-test-id') || '').toLowerCase();
+    if (/settings|smile|send|pin|donate|sub/.test(testId)) return true;
+    const cls = (el.className || '').toString().toLowerCase();
+    if (/settings|smile|send|donate|subscribe|prediction/.test(cls)) return true;
+    return false;
+  }
+
+  function tryAutoClaimPoints() {
+    if (!settings.autoClaimPoints) return;
+    const now = Date.now();
+    if (now - lastBonusClaimAt < BONUS_CLAIM_COOLDOWN_MS) return;
+
+    const chatRoot = document.querySelector('[data-test-id="chatContainer"]') ||
+      document.querySelector('[class*="Chat_root_"]');
+    if (!chatRoot) return;
+
+    let candidate = null;
+    for (const sel of BONUS_DIRECT_SELECTORS) {
+      const list = chatRoot.querySelectorAll(sel);
+      for (const el of list) {
+        if (!isExcludedBonusButton(el) && isElementVisible(el)) {
+          candidate = el;
+          break;
+        }
+      }
+      if (candidate) break;
+    }
+
+    if (!candidate) {
+      const bottomPanel = chatRoot.querySelector('[class*="ChatBottomPanel_root_"]') || chatRoot;
+      const buttons = bottomPanel.querySelectorAll('button, [role="button"]');
+      for (const btn of buttons) {
+        if (isExcludedBonusButton(btn) || !isElementVisible(btn)) continue;
+        const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${btn.textContent || ''}`.trim();
+        if (/забрать|получить бонус|бонус\s*\+|claim/i.test(label)) {
+          candidate = btn;
+          break;
+        }
+        const useEl = btn.querySelector('svg use');
+        const href = (useEl && (useEl.getAttribute('href') || useEl.getAttribute('xlink:href'))) || '';
+        if (/(chest|box|gift|present|bonus|drop)/i.test(href) && !/coin|settings|smile|send|pin/i.test(href)) {
+          candidate = btn;
+          break;
+        }
+      }
+    }
+
+    if (candidate) {
+      lastBonusClaimAt = now;
+      claimedBonusesCount++;
+      candidate.click();
+    }
   }
 
   // --- API плеера ---
@@ -1051,6 +1283,10 @@
   function renderSettingsMenuContent(menu) {
     const bufText = lastStatusInfo.bufAhead !== null ? `${lastStatusInfo.bufAhead.toFixed(1)} с` : '—';
     const curTargetText = `${(currentTargetOffsetMs / 1000).toFixed(1)} с`;
+    const chKey = getChannelKey();
+    const compEnabled = isCompressorEnabledForCurrentChannel();
+    const compLabel = chKey ? `Компрессор (${chKey})` : 'Компрессор звука';
+    const bonusSuffix = claimedBonusesCount > 0 ? ` · Бонусов: ${claimedBonusesCount}` : '';
     const qualityOptsHtml = QUALITY_OPTIONS.map(
       (opt) => `<option value="${opt.value}"${settings.preferredQuality === opt.value ? ' selected' : ''}>${opt.label}</option>`
     ).join('');
@@ -1099,7 +1335,17 @@
         </div>
       </div>
 
+      <div class="vkle-row">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="Выравнивание громкости через Web Audio API (сохраняется отдельно для каждого канала)">${compLabel}</span>
+        <button type="button" class="vkle-switch" data-channel-key="compressor" role="switch" aria-checked="${compEnabled}"></button>
+      </div>
+
       <div class="vkle-sep"></div>
+
+      <div class="vkle-row">
+        <span>Авто-сбор баллов</span>
+        <button type="button" class="vkle-switch" data-key="autoClaimPoints" role="switch" aria-checked="${settings.autoClaimPoints}"></button>
+      </div>
 
       <div class="vkle-row">
         <span>Таймстампы чата (ЧЧ:ММ:СС)</span>
@@ -1119,7 +1365,17 @@
         </div>
       </div>
 
-      <div class="vkle-status">Буфер: ${bufText} · Цель: ${curTargetText} · ${lastStatusInfo.quality} · ${lastStatusInfo.mode}</div>
+      <div class="vkle-row">
+        <span>Скрыть лишний шум</span>
+        <button type="button" class="vkle-switch" data-key="hideChatNoise" role="switch" aria-checked="${settings.hideChatNoise}"></button>
+      </div>
+
+      <div class="vkle-row">
+        <span>Зебра и разделитель</span>
+        <button type="button" class="vkle-switch" data-key="chatZebra" role="switch" aria-checked="${settings.chatZebra}"></button>
+      </div>
+
+      <div class="vkle-status">Буфер: ${bufText} · Цель: ${curTargetText} · ${lastStatusInfo.quality} · ${lastStatusInfo.mode}${bonusSuffix}</div>
     `;
   }
 
@@ -1162,6 +1418,11 @@
       e.stopPropagation();
       const sw = e.target.closest('.vkle-switch');
       if (sw) {
+        if (sw.dataset.channelKey === 'compressor') {
+          setCompressorForCurrentChannel(!isCompressorEnabledForCurrentChannel());
+          onSettingsChanged('compressor');
+          return;
+        }
         const key = sw.dataset.key;
         settings[key] = !settings[key];
         onSettingsChanged(key);
@@ -1193,6 +1454,7 @@
       }
       if (e.target.closest('[data-action="reset"]')) {
         settings = { ...DEFAULT_SETTINGS };
+        setCompressorForCurrentChannel(false);
         onSettingsChanged('reset');
       }
     });
@@ -1351,6 +1613,7 @@
     injectStyles();
     applyDocumentSettings();
     ensureChatObserver();
+    tryAutoClaimPoints();
 
     const api = getPlayerApi();
     if (api) {
@@ -1364,7 +1627,10 @@
     }
 
     const video = findDeep(document, 'video');
-    if (video) bindVideoListeners(video);
+    if (video) {
+      bindVideoListeners(video);
+      syncAudioCompressor(video);
+    }
 
     const lag = getLag(api, video);
     const bufAhead = getBufferedAhead(video);
@@ -1427,7 +1693,8 @@
       const statusEl = menu.querySelector('.vkle-status');
       if (statusEl) {
         const bufText = bufAhead !== null ? `${bufAhead.toFixed(1)} с` : '—';
-        statusEl.textContent = `Буфер: ${bufText} · Цель: ${(currentTargetOffsetMs / 1000).toFixed(1)} с · ${lastStatusInfo.quality} · ${lastStatusInfo.mode}`;
+        const bonusSuffix = claimedBonusesCount > 0 ? ` · Бонусов: ${claimedBonusesCount}` : '';
+        statusEl.textContent = `Буфер: ${bufText} · Цель: ${(currentTargetOffsetMs / 1000).toFixed(1)} с · ${lastStatusInfo.quality} · ${lastStatusInfo.mode}${bonusSuffix}`;
       }
       positionSettingsMenu(menu, badge);
     }
