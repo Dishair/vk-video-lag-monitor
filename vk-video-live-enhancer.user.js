@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.7
+// @version      6.8
 // @description  VK Video Live Enhancer: антилаг (4.0 с), авторелоад (>10 с), выбор качества, постримовый компрессор звука, авто-сбор баллов, inline-таймстампы ЧЧ:ММ:СС, шрифт 14 px, фильтр шума и зебра чата на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
@@ -65,7 +65,7 @@
   ];
   const VALID_QUALITY_VALUES = new Set(QUALITY_OPTIONS.map((o) => o.value));
 
-  const SETTINGS_SCHEMA_VERSION = 3;
+  const SETTINGS_SCHEMA_VERSION = 4;
   const DEFAULT_SETTINGS = {
     schemaVersion: SETTINGS_SCHEMA_VERSION,
     antiLag: true,
@@ -79,7 +79,7 @@
     customFontEnabled: true,
     chatFontSize: 14,
     hideChatNoise: false,
-    chatZebra: false,
+    chatZebra: true,
   };
 
   function clampNum(val, min, max, fallback) {
@@ -106,7 +106,10 @@
         if (typeof parsed.chatTimestamps === 'boolean') out.chatTimestamps = parsed.chatTimestamps;
         if (typeof parsed.customFontEnabled === 'boolean') out.customFontEnabled = parsed.customFontEnabled;
         if (typeof parsed.hideChatNoise === 'boolean') out.hideChatNoise = parsed.hideChatNoise;
-        if (typeof parsed.chatZebra === 'boolean') out.chatZebra = parsed.chatZebra;
+        if (typeof parsed.chatZebra === 'boolean') {
+          // Миграция дефолта зебры false -> true со схемы < 4 (v6.7)
+          out.chatZebra = (parsed.schemaVersion || 1) < 4 && parsed.chatZebra === false ? true : parsed.chatZebra;
+        }
         // Миграция дефолта 1.8 с -> 4.0 с со схемы v1 (6.3), если пользователь не менял цель вручную
         const rawTarget = (parsed.schemaVersion || 1) < 2 && parsed.targetOffsetMs === 1800
           ? DEFAULT_SETTINGS.targetOffsetMs
@@ -787,11 +790,15 @@
 
   function isExcludedBonusButton(el) {
     if (!el) return true;
-    if (el.closest('[class*="PredictionPopup"], [class*="ChatPinned_"], [class*="DonateButton_"]')) return true;
+    // Никогда не кликаем по балансу баллов (открывает магазин наград), по самим карточкам
+    // внутри магазина (чтобы не потратить баллы!), по прогнозам, закрепам и кнопкам ввода.
+    if (el.closest('[class*="Shop_root_"], [class*="ChatRewards_modal_"], [class*="PredictionPopup"], [class*="ChatPinned_"], [class*="DonateButton_"], [class*="ChatPublisher_"]')) {
+      return true;
+    }
     const testId = (el.getAttribute('data-test-id') || '').toLowerCase();
-    if (/settings|smile|send|pin|donate|sub/.test(testId)) return true;
+    if (/pointactionsbutton|settings|smile|send|submit|pin|donate|sub/.test(testId)) return true;
     const cls = (el.className || '').toString().toLowerCase();
-    if (/settings|smile|send|donate|subscribe|prediction/.test(cls)) return true;
+    if (/buttonpoints|settings|smile|send|donate|subscribe|prediction|cancel|close/.test(cls)) return true;
     return false;
   }
 
@@ -805,17 +812,36 @@
     if (!chatRoot) return;
 
     let candidate = null;
-    for (const sel of BONUS_DIRECT_SELECTORS) {
-      const list = chatRoot.querySelectorAll(sel);
-      for (const el of list) {
-        if (!isExcludedBonusButton(el) && isElementVisible(el)) {
-          candidate = el;
+
+    // 1) Основной путь: в PointActions_root_* обычно только одна кнопка баланса
+    // (pointActionsButton / PointActions_buttonPoints_*), а при появлении бонуса
+    // рядом рендерится кнопка сбора сундука/баллов.
+    const pointActions = chatRoot.querySelector('[class*="PointActions_root_"]');
+    if (pointActions) {
+      const paButtons = pointActions.querySelectorAll('button, [role="button"]');
+      for (const btn of paButtons) {
+        if (!isExcludedBonusButton(btn) && isElementVisible(btn)) {
+          candidate = btn;
           break;
         }
       }
-      if (candidate) break;
     }
 
+    // 2) Прямые селекторы бонусных кнопок в области чата.
+    if (!candidate) {
+      for (const sel of BONUS_DIRECT_SELECTORS) {
+        const list = chatRoot.querySelectorAll(sel);
+        for (const el of list) {
+          if (!isExcludedBonusButton(el) && isElementVisible(el)) {
+            candidate = el;
+            break;
+          }
+        }
+        if (candidate) break;
+      }
+    }
+
+    // 3) Фоллбэк по тексту/иконке внутри ChatBottomPanel_root_*.
     if (!candidate) {
       const bottomPanel = chatRoot.querySelector('[class*="ChatBottomPanel_root_"]') || chatRoot;
       const buttons = bottomPanel.querySelectorAll('button, [role="button"]');
