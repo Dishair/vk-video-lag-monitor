@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.5
-// @description  Индикатор лага и скорости (1 с / 5 с) + панель настроек: умный антилаг (цель 4.0 с, до 6.0 с), авторелоад при >10 с, максимальное качество, inline-таймстампы ЧЧ:ММ:СС и настраиваемый шрифт чата (14 px) на live.vkvideo.ru
+// @version      6.6
+// @description  Индикатор лага и скорости (1 с / 5 с) + панель настроек: умный антилаг (цель 4.0 с, до 6.0 с), авторелоад при >10 с, выбор качества (макс / 2160p..240p с подбором ближайшего), inline-таймстампы ЧЧ:ММ:СС и настраиваемый шрифт чата (14 px) на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -49,14 +49,27 @@
   // Максимум записей в кэше таймстампов сообщений чата.
   const CHAT_TS_CACHE_MAX = 2000;
 
-  const SETTINGS_SCHEMA_VERSION = 2;
+  const QUALITY_OPTIONS = [
+    { value: 'max', label: 'Макс' },
+    { value: '2160', label: '2160p' },
+    { value: '1440', label: '1440p' },
+    { value: '1080', label: '1080p' },
+    { value: '720', label: '720p' },
+    { value: '480', label: '480p' },
+    { value: '360', label: '360p' },
+    { value: '240', label: '240p' },
+    { value: 'auto', label: 'Как на сайте' },
+  ];
+  const VALID_QUALITY_VALUES = new Set(QUALITY_OPTIONS.map((o) => o.value));
+
+  const SETTINGS_SCHEMA_VERSION = 3;
   const DEFAULT_SETTINGS = {
     schemaVersion: SETTINGS_SCHEMA_VERSION,
     antiLag: true,
     targetOffsetMs: 4000,
     autoReload: true,
     reloadThresholdS: 10,
-    maxQuality: true,
+    preferredQuality: 'max',
     lagDisplayIntervalS: 5,
     chatTimestamps: true,
     customFontEnabled: true,
@@ -77,7 +90,12 @@
         const parsed = JSON.parse(raw);
         if (typeof parsed.antiLag === 'boolean') out.antiLag = parsed.antiLag;
         if (typeof parsed.autoReload === 'boolean') out.autoReload = parsed.autoReload;
-        if (typeof parsed.maxQuality === 'boolean') out.maxQuality = parsed.maxQuality;
+        if (typeof parsed.preferredQuality === 'string' && VALID_QUALITY_VALUES.has(parsed.preferredQuality)) {
+          out.preferredQuality = parsed.preferredQuality;
+        } else if (typeof parsed.maxQuality === 'boolean') {
+          // Миграция с булева maxQuality (v6.3–6.5)
+          out.preferredQuality = parsed.maxQuality ? 'max' : 'auto';
+        }
         if (typeof parsed.chatTimestamps === 'boolean') out.chatTimestamps = parsed.chatTimestamps;
         if (typeof parsed.customFontEnabled === 'boolean') out.customFontEnabled = parsed.customFontEnabled;
         // Миграция дефолта 1.8 с -> 4.0 с со схемы v1 (6.3), если пользователь не менял цель вручную
@@ -351,6 +369,24 @@
         color: #fff;
         font-weight: 600;
       }
+      #${MENU_ID} .vkle-select {
+        background: #2a2c32;
+        color: #fff;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 6px;
+        padding: 3px 6px;
+        font: 12px/1.2 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+        cursor: pointer;
+        outline: none;
+      }
+      #${MENU_ID} .vkle-select:hover,
+      #${MENU_ID} .vkle-select:focus {
+        border-color: #3d8bfd;
+      }
+      #${MENU_ID} .vkle-select option {
+        background: #1d1e22;
+        color: #fff;
+      }
       #${MENU_ID} .vkle-status {
         margin-top: 8px;
         padding-top: 7px;
@@ -616,7 +652,7 @@
   let consecutiveHighReloads = 0;
   let pendingReloadCheckAt = 0;
   let fallbackCatchupActive = false;
-  let lastStatusInfo = { bufAhead: null, mode: '—' };
+  let lastStatusInfo = { bufAhead: null, mode: '—', quality: '—' };
   let displayedLag = null;
   let lastLagDisplayAt = 0;
   let lagWindowSamples = [];
@@ -657,16 +693,71 @@
     lagWindowSamples = [];
   }
 
-  function enforceMaxQuality(api) {
-    if (!settings.maxQuality) return;
+  function getTrackHeight(track) {
+    if (track?.size && typeof track.size.height === 'number' && track.size.height > 0) {
+      return track.size.height;
+    }
+    const q = String(track?.quality || '');
+    const m = q.match(/(\d{3,4})/);
+    return m ? Number(m[1]) : 0;
+  }
+
+  function getTrackFpsOrBitrate(track) {
+    const fps = typeof track?.fps === 'number' ? track.fps : 0;
+    const br = typeof track?.bitrate === 'number' ? track.bitrate : 0;
+    return fps * 1e9 + br;
+  }
+
+  // Подбирает нужный трек под preferredQuality:
+  // - 'max' -> максимальная высота (при равной высоте — выше FPS/битрейт)
+  // - '1440'/'1080'/'720'/... -> ближайший по высоте (например 640p при выборе 720p);
+  //   при равной дистанции предпочитаем <= цели, при равной высоте — выше FPS/битрейт.
+  function pickVideoTrack(tracks, pref) {
+    const valid = tracks.filter((t) => getTrackHeight(t) > 0);
+    if (!valid.length) return tracks[tracks.length - 1];
+
+    if (pref === 'max') {
+      return valid.reduce((best, cur) => {
+        const bh = getTrackHeight(best);
+        const ch = getTrackHeight(cur);
+        if (ch !== bh) return ch > bh ? cur : best;
+        return getTrackFpsOrBitrate(cur) > getTrackFpsOrBitrate(best) ? cur : best;
+      });
+    }
+
+    const targetH = Number(pref);
+    if (!Number.isFinite(targetH) || targetH <= 0) return valid[valid.length - 1];
+
+    return valid.reduce((best, cur) => {
+      const bh = getTrackHeight(best);
+      const ch = getTrackHeight(cur);
+      const bd = Math.abs(bh - targetH);
+      const cd = Math.abs(ch - targetH);
+      if (cd !== bd) return cd < bd ? cur : best;
+      if (ch !== bh) {
+        // При равной дистанции (например 640p vs 800p для 720p) берём не превышающий цель
+        const curFits = ch <= targetH;
+        const bestFits = bh <= targetH;
+        if (curFits !== bestFits) return curFits ? cur : best;
+        return ch > bh ? cur : best;
+      }
+      return getTrackFpsOrBitrate(cur) > getTrackFpsOrBitrate(best) ? cur : best;
+    });
+  }
+
+  function enforcePreferredQuality(api) {
+    if (settings.preferredQuality === 'auto') return;
     if (qualityEnforcedForEl === api.el) return;
     try {
       const tracks = api.info.availableVideoTracks$.getValue();
       if (!tracks || !tracks.length) return;
-      const maxTrack = tracks.reduce((a, b) => (b.size.height > a.size.height ? b : a));
+      const targetTrack = pickVideoTrack(tracks, settings.preferredQuality);
+      if (!targetTrack) return;
+      const currentTrack = api.info.currentVideoTrack$?.getValue?.();
       const current = api.info.currentQuality$.getValue();
       const isAuto = api.info.isAutoQualityEnabled$.getValue();
-      if (isAuto || current !== maxTrack.quality) {
+      const sameTrack = currentTrack ? currentTrack === targetTrack : current === targetTrack.quality;
+      if (isAuto || !sameTrack) {
         const desired = api.desiredState;
         if (
           desired &&
@@ -674,9 +765,9 @@
           desired.videoTrack && typeof desired.videoTrack.setState === 'function'
         ) {
           desired.autoVideoTrackSwitching.setState(false);
-          desired.videoTrack.setState(maxTrack);
+          desired.videoTrack.setState(targetTrack);
         } else if (api.actions && typeof api.actions.setQuality === 'function') {
-          api.actions.setQuality(maxTrack.quality, false);
+          api.actions.setQuality(targetTrack.quality, false);
         }
       }
       qualityEnforcedForEl = api.el;
@@ -829,7 +920,7 @@
         video.playbackRate = 1.0;
         fallbackCatchupActive = false;
       }
-      lastStatusInfo = { bufAhead, mode: 'выкл' };
+      lastStatusInfo = { ...lastStatusInfo, bufAhead, mode: 'выкл' };
       return;
     }
 
@@ -838,7 +929,7 @@
         video.playbackRate = 1.0;
         fallbackCatchupActive = false;
       }
-      lastStatusInfo = { bufAhead, mode: isUserInDvr(api) ? 'DVR' : 'пауза' };
+      lastStatusInfo = { ...lastStatusInfo, bufAhead, mode: isUserInDvr(api) ? 'DVR' : 'пауза' };
       return;
     }
 
@@ -864,7 +955,7 @@
 
     if (nativeLlActive) {
       fallbackCatchupActive = false;
-      lastStatusInfo = { bufAhead, mode: 'LL-CMAF' };
+      lastStatusInfo = { ...lastStatusInfo, bufAhead, mode: 'LL-CMAF' };
       const smoothedMs = engine?.liveBuffer?.smoothed$?.getValue?.();
       const currentBufMs = typeof smoothedMs === 'number'
         ? smoothedMs
@@ -881,7 +972,7 @@
     }
 
     // Фоллбэк для стримов без активного DASH_LIVE_CMAF low-latency.
-    lastStatusInfo = { bufAhead, mode: 'fallback' };
+    lastStatusInfo = { ...lastStatusInfo, bufAhead, mode: 'fallback' };
     const minSafeBufS = Math.max(1.8, currentTargetOffsetMs / 1000);
     if (video.readyState < 3 || bufAhead === null) {
       if (fallbackCatchupActive) {
@@ -960,6 +1051,9 @@
   function renderSettingsMenuContent(menu) {
     const bufText = lastStatusInfo.bufAhead !== null ? `${lastStatusInfo.bufAhead.toFixed(1)} с` : '—';
     const curTargetText = `${(currentTargetOffsetMs / 1000).toFixed(1)} с`;
+    const qualityOptsHtml = QUALITY_OPTIONS.map(
+      (opt) => `<option value="${opt.value}"${settings.preferredQuality === opt.value ? ' selected' : ''}>${opt.label}</option>`
+    ).join('');
     menu.innerHTML = `
       <div class="vkle-header">
         <span class="vkle-title">VK Video Live Enhancer</span>
@@ -993,8 +1087,8 @@
       </div>
 
       <div class="vkle-row">
-        <span>Макс. качество при входе</span>
-        <button type="button" class="vkle-switch" data-key="maxQuality" role="switch" aria-checked="${settings.maxQuality}"></button>
+        <span>Качество видео</span>
+        <select class="vkle-select" data-select="preferredQuality">${qualityOptsHtml}</select>
       </div>
 
       <div class="vkle-row">
@@ -1025,7 +1119,7 @@
         </div>
       </div>
 
-      <div class="vkle-status">Буфер: ${bufText} · Цель: ${curTargetText} · Режим: ${lastStatusInfo.mode}</div>
+      <div class="vkle-status">Буфер: ${bufText} · Цель: ${curTargetText} · ${lastStatusInfo.quality} · ${lastStatusInfo.mode}</div>
     `;
   }
 
@@ -1037,7 +1131,7 @@
       effectiveReloadThresholdS = settings.reloadThresholdS;
       consecutiveHighReloads = 0;
     }
-    if (changedKey === 'maxQuality' && settings.maxQuality) {
+    if (changedKey === 'preferredQuality' || changedKey === 'reset') {
       qualityEnforcedForEl = null;
     }
     if (changedKey === 'antiLag' && settings.antiLag) {
@@ -1100,6 +1194,16 @@
       if (e.target.closest('[data-action="reset"]')) {
         settings = { ...DEFAULT_SETTINGS };
         onSettingsChanged('reset');
+      }
+    });
+
+    menu.addEventListener('change', (e) => {
+      const sel = e.target.closest('.vkle-select');
+      if (!sel) return;
+      const key = sel.dataset.select;
+      if (key === 'preferredQuality' && VALID_QUALITY_VALUES.has(sel.value)) {
+        settings.preferredQuality = sel.value;
+        onSettingsChanged(key);
       }
     });
 
@@ -1251,8 +1355,12 @@
     const api = getPlayerApi();
     if (api) {
       if (trackedPlayerEl !== api.el) resetPlayerState(api.el);
-      enforceMaxQuality(api);
+      enforcePreferredQuality(api);
       enforceLowLatencyOnce(api);
+      try {
+        const curQ = api.info.currentQuality$?.getValue?.();
+        if (curQ) lastStatusInfo.quality = curQ;
+      } catch (e) {}
     }
 
     const video = findDeep(document, 'video');
@@ -1319,7 +1427,7 @@
       const statusEl = menu.querySelector('.vkle-status');
       if (statusEl) {
         const bufText = bufAhead !== null ? `${bufAhead.toFixed(1)} с` : '—';
-        statusEl.textContent = `Буфер: ${bufText} · Цель: ${(currentTargetOffsetMs / 1000).toFixed(1)} с · Режим: ${lastStatusInfo.mode}`;
+        statusEl.textContent = `Буфер: ${bufText} · Цель: ${(currentTargetOffsetMs / 1000).toFixed(1)} с · ${lastStatusInfo.quality} · ${lastStatusInfo.mode}`;
       }
       positionSettingsMenu(menu, badge);
     }
