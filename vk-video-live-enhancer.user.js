@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.10
-// @description  VK Video Live Enhancer: иерархическое меню настроек, плавный антилаг без рывков (4.0 с), умный авторелоад (>10 с), выбор качества, постримовый компрессор, авто-сбор баллов, inline-таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
+// @version      6.11
+// @description  VK Video Live Enhancer: авто-смена плохого CDN + ручная кнопка, иерархическое меню, плавный антилаг (4.0 с), авторелоад (>10 с), выбор качества, постримовый компрессор, авто-сбор баллов, inline-таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -51,6 +51,15 @@
   const AUTO_RELOAD_COOLDOWN_MS = 15000;
   const RELOAD_LIVE_PREVIEW_MS = 5000; // 5 с после релоада показываем лаг каждую секунду без 5с-холда
 
+  // Параметры умного CDN-фейловера.
+  const CDN_STALL_WINDOW_MS = 45000;      // окно подсчёта сталлов (45 с)
+  const CDN_STALL_THRESHOLD = 3;          // >= 3 сталлов за окно -> смена CDN
+  const CDN_STALL_DEBOUNCE_MS = 5000;     // не чаще 1 зачёта в 5 с
+  const CDN_AUTO_SWITCH_COOLDOWN_MS = 60000;
+  const CDN_BAD_TTL_MS = 10 * 60 * 1000;  // ЧС плохого CDN на 10 мин
+  const CDN_MAX_AUTO_SWITCHES = 3;        // лимит авто-переключений (защита, если упал ингест стримера)
+  const CDN_PROBE_TIMEOUT_MS = 3500;
+
   // Максимум записей в кэше таймстампов сообщений чата.
   const CHAT_TS_CACHE_MAX = 2000;
 
@@ -67,13 +76,14 @@
   ];
   const VALID_QUALITY_VALUES = new Set(QUALITY_OPTIONS.map((o) => o.value));
 
-  const SETTINGS_SCHEMA_VERSION = 5;
+  const SETTINGS_SCHEMA_VERSION = 6;
   const DEFAULT_SETTINGS = {
     schemaVersion: SETTINGS_SCHEMA_VERSION,
     antiLag: true,
     targetOffsetMs: 4000,
     autoReload: true,
     reloadThresholdS: 10,
+    autoSwitchCdn: true,
     preferredQuality: 'max',
     lagDisplayIntervalS: 5,
     autoClaimPoints: true,
@@ -103,6 +113,7 @@
         const schema = parsed.schemaVersion || 1;
         if (typeof parsed.antiLag === 'boolean') out.antiLag = parsed.antiLag;
         if (typeof parsed.autoReload === 'boolean') out.autoReload = parsed.autoReload;
+        if (typeof parsed.autoSwitchCdn === 'boolean') out.autoSwitchCdn = parsed.autoSwitchCdn;
         if (typeof parsed.preferredQuality === 'string' && VALID_QUALITY_VALUES.has(parsed.preferredQuality)) {
           out.preferredQuality = parsed.preferredQuality;
         } else if (typeof parsed.maxQuality === 'boolean') {
@@ -528,6 +539,32 @@
       #${MENU_ID} .vkle-select option {
         background: #1d1e22;
         color: #fff;
+      }
+      #${MENU_ID} .vkle-action-btn {
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(255, 255, 255, 0.08);
+        color: #fff;
+        font-size: 11px;
+        line-height: 1.2;
+        padding: 4px 8px;
+        border-radius: 6px;
+        cursor: pointer;
+        flex: none;
+        white-space: nowrap;
+      }
+      #${MENU_ID} .vkle-action-btn:hover:not(:disabled) {
+        background: #3d8bfd;
+        border-color: #3d8bfd;
+      }
+      #${MENU_ID} .vkle-action-btn:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      #${MENU_ID} .vkle-cdn-info {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
       }
       #${MENU_ID} .vkle-status {
         margin-top: 8px;
@@ -996,17 +1033,307 @@
   let consecutiveHighReloads = 0;
   let pendingReloadCheckAt = 0;
   let fallbackCatchupActive = false;
-  let lastStatusInfo = { bufAhead: null, mode: '—', quality: '—' };
+  let lastStatusInfo = { bufAhead: null, mode: '—', quality: '—', cdnHost: '', rttMs: null };
   let displayedLag = null;
   let lastLagDisplayAt = 0;
   let lagWindowSamples = [];
+
+  // Состояние детектора и свитчера CDN.
+  const badCdnMap = new Map(); // hostname -> expireTs
+  let playerInitAt = Date.now();
+  let cdnStallTimestamps = [];
+  let lastCdnStallRecordedAt = 0;
+  let lastCdnSwitchAt = 0;
+  let autoCdnSwitchesCount = 0;
+  let cdnSwitching = false;
+  let cdnFeedbackText = '';
+  let cdnFeedbackUntil = 0;
+
+  function shortHostName(host) {
+    if (!host) return '—';
+    return String(host).replace(/\.okcdn\.ru$/i, '');
+  }
+
+  function isHostBad(host) {
+    if (!host) return false;
+    const exp = badCdnMap.get(host);
+    if (!exp) return false;
+    if (Date.now() > exp) {
+      badCdnMap.delete(host);
+      return false;
+    }
+    return true;
+  }
+
+  function markHostBad(host) {
+    if (!host) return;
+    badCdnMap.set(host, Date.now() + CDN_BAD_TTL_MS);
+  }
+
+  function getStreamSlotInfo() {
+    const segs = (location.pathname || '').split('/').filter(Boolean);
+    if (!segs.length) return null;
+    const channel = segs[0];
+    if (segs[1] === 'record' || segs[1] === 'video' || segs[1] === 'clip') return null;
+    const slot = segs[1] === 'stream' && segs[2] ? segs[2] : 'default';
+    return { channel, slot };
+  }
+
+  function extractHostFromUrl(url) {
+    try {
+      return new URL(url).hostname;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function getCurrentCdnHost(api) {
+    try {
+      const h = api?.info?.hostname$?.getValue?.();
+      if (typeof h === 'string' && h.length) return h;
+    } catch (e) {}
+    try {
+      const m = api?.engine?.manifestUrlString;
+      if (typeof m === 'string' && m.length) return extractHostFromUrl(m);
+    } catch (e) {}
+    return '';
+  }
+
+  function setCdnFeedback(msg, durationMs) {
+    cdnFeedbackText = msg;
+    cdnFeedbackUntil = Date.now() + (durationMs || 5000);
+    const menu = document.getElementById(MENU_ID);
+    if (menu) renderSettingsMenuContent(menu);
+  }
+
+  async function probeManifestUrl(url) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), CDN_PROBE_TIMEOUT_MS);
+    const t0 = performance.now();
+    try {
+      const resp = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
+      if (!resp.ok) return { ok: false, rttMs: Infinity };
+      const text = await resp.text();
+      const rttMs = Math.round(performance.now() - t0);
+      return { ok: text.includes('<MPD') || text.includes('#EXTM3U'), rttMs };
+    } catch (e) {
+      return { ok: false, rttMs: Infinity };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function fetchStreamPlayerData(channel, slot) {
+    const apiUrl = `https://api.live.vkvideo.ru/v8/channel/${encodeURIComponent(channel)}/stream/slot/${encodeURIComponent(slot)}`;
+    const resp = await fetch(apiUrl, { credentials: 'include', cache: 'no-store' });
+    if (!resp.ok) return null;
+    const json = await resp.json();
+    const stream = json?.data?.stream || json?.data;
+    if (!stream || !stream.playerData || !stream.playerData.urls) return null;
+    return {
+      playerData: stream.playerData,
+      sharedPlayerData: stream.sharedPlayerData || null,
+    };
+  }
+
+  async function findHealthyCdnCandidate(channel, slot, avoidHost) {
+    const candidatesByHost = new Map();
+    const maxAttempts = 4;
+
+    for (let i = 0; i < maxAttempts; i++) {
+      let data;
+      try {
+        data = await fetchStreamPlayerData(channel, slot);
+      } catch (e) {
+        data = null;
+      }
+      if (!data) continue;
+
+      const sets = [data.playerData, data.sharedPlayerData].filter((s) => s && s.urls && s.urls.liveCMAF);
+      for (const s of sets) {
+        const mpd = s.urls.liveCMAF;
+        const host = extractHostFromUrl(mpd);
+        if (!host || host === avoidHost || candidatesByHost.has(host)) continue;
+        candidatesByHost.set(host, { host, mpd, urls: s.urls, failoverHost: s.failoverHost || '' });
+      }
+
+      // Если уже нашли хотя бы одного кандидата не из чёрного списка — можно проверять.
+      const cleanList = [...candidatesByHost.values()].filter((c) => !isHostBad(c.host));
+      if (cleanList.length >= 2 || (cleanList.length >= 1 && i >= 1)) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    const all = [...candidatesByHost.values()];
+    if (!all.length) return null;
+    // Сначала пробуем хосты не из ЧС, и только если все в ЧС — остальные отличные от текущего.
+    const ordered = [
+      ...all.filter((c) => !isHostBad(c.host)),
+      ...all.filter((c) => isHostBad(c.host)),
+    ];
+
+    let best = null;
+    for (const cand of ordered) {
+      const probe = await probeManifestUrl(cand.mpd);
+      if (probe.ok) {
+        if (!best || probe.rttMs < best.rttMs) {
+          best = { ...cand, rttMs: probe.rttMs };
+        }
+        // Если отклик быстрый (< 250 мс) и хост не в ЧС — берём сразу без лишнего ожидания.
+        if (probe.rttMs < 250 && !isHostBad(cand.host)) break;
+      } else {
+        markHostBad(cand.host);
+      }
+    }
+    return best;
+  }
+
+  async function applyCdnCandidate(api, oldHost, candidate) {
+    const engine = api?.engine;
+    let switched = false;
+
+    // 1) Основной горячий путь: подменяем manifestUrlString (и связанные строковые URL-поля
+    // на старом хосте) в DashProviderPlayer и дёргаем seekLive(0). Сохраняет <video>,
+    // аудио-компрессор, громкость, качество и fullscreen без перезагрузки страницы и чата.
+    if (engine && typeof engine.seekLive === 'function') {
+      try {
+        let patched = false;
+        for (const key of Object.keys(engine)) {
+          const val = engine[key];
+          if (typeof val === 'string' && oldHost && val.includes(oldHost) && val.includes('.mpd')) {
+            engine[key] = candidate.mpd;
+            patched = true;
+          }
+        }
+        if (!patched && typeof engine.manifestUrlString === 'string') {
+          engine.manifestUrlString = candidate.mpd;
+          patched = true;
+        }
+        if (patched) {
+          lastReloadAt = Date.now();
+          reloadLivePreviewUntil = lastReloadAt + RELOAD_LIVE_PREVIEW_MS;
+          await engine.seekLive(0);
+          switched = true;
+        }
+      } catch (e) {}
+    }
+
+    // Проверяем через 1.2 с, реально ли плеер перешёл на новый хост.
+    if (switched) {
+      await new Promise((r) => setTimeout(r, 1200));
+      const nowHost = getCurrentCdnHost(getPlayerApi());
+      if (nowHost === candidate.host) return true;
+    }
+
+    // 2) Резервный горячий путь: обновляем конфиг плеера через updatePlayer() с новыми urls.
+    try {
+      const el = api?.el;
+      if (el && el.videoConfig && typeof el.updatePlayer === 'function') {
+        const nextCfg = { ...el.videoConfig };
+        if (nextCfg.urls && typeof nextCfg.urls === 'object') {
+          nextCfg.urls = { ...nextCfg.urls, ...candidate.urls };
+        }
+        if (candidate.failoverHost && 'failoverHost' in nextCfg) {
+          nextCfg.failoverHost = candidate.failoverHost;
+        }
+        lastReloadAt = Date.now();
+        reloadLivePreviewUntil = lastReloadAt + RELOAD_LIVE_PREVIEW_MS;
+        qualityEnforcedForEl = null;
+        el.updatePlayer(nextCfg);
+        await new Promise((r) => setTimeout(r, 1400));
+        const nowHost = getCurrentCdnHost(getPlayerApi());
+        if (nowHost === candidate.host || (oldHost && nowHost && nowHost !== oldHost)) return true;
+      }
+    } catch (e) {}
+
+    return switched;
+  }
+
+  async function switchCdnServer(isManual) {
+    if (cdnSwitching) return;
+    const api = getPlayerApi();
+    if (!api) return;
+    try {
+      if (api.info.isLive$?.getValue?.() === false) {
+        if (isManual) setCdnFeedback('Только для лайва', 3000);
+        return;
+      }
+    } catch (e) {}
+
+    const slotInfo = getStreamSlotInfo();
+    if (!slotInfo) {
+      if (isManual) setCdnFeedback('Канал не найден', 3000);
+      return;
+    }
+
+    const oldHost = getCurrentCdnHost(api);
+    if (oldHost) markHostBad(oldHost);
+    if (isManual) autoCdnSwitchesCount = 0;
+
+    cdnSwitching = true;
+    lastCdnSwitchAt = Date.now();
+    cdnStallTimestamps = [];
+    setCdnFeedback('Ищу быстрый CDN...', 10000);
+
+    try {
+      const candidate = await findHealthyCdnCandidate(slotInfo.channel, slotInfo.slot, oldHost);
+      if (!candidate) {
+        setCdnFeedback('Другой CDN не найден', 4000);
+        return;
+      }
+      setCdnFeedback(`→ ${shortHostName(candidate.host)} (${candidate.rttMs} мс)...`, 8000);
+      const ok = await applyCdnCandidate(api, oldHost, candidate);
+      if (ok) {
+        lastStatusInfo.cdnHost = candidate.host;
+        pulseBadge();
+        setCdnFeedback(`✓ ${shortHostName(candidate.host)} (${candidate.rttMs} мс)`, 6000);
+      } else {
+        setCdnFeedback('Плеер не сменил CDN', 4000);
+      }
+    } catch (e) {
+      setCdnFeedback('Ошибка смены CDN', 4000);
+    } finally {
+      cdnSwitching = false;
+      const menu = document.getElementById(MENU_ID);
+      if (menu) renderSettingsMenuContent(menu);
+    }
+  }
+
+  function recordCdnStall(video) {
+    if (!video || video.paused || video.ended || video.seeking) return;
+    if (navigator.onLine === false) return;
+    const now = Date.now();
+    if (now - playerInitAt < 10000) return;
+    if (now - lastReloadAt < 8000) return;
+    if (now - lastCdnSwitchAt < 10000) return;
+    if (now - lastCdnStallRecordedAt < CDN_STALL_DEBOUNCE_MS) return;
+
+    lastCdnStallRecordedAt = now;
+    cdnStallTimestamps.push(now);
+    cdnStallTimestamps = cdnStallTimestamps.filter((ts) => now - ts <= CDN_STALL_WINDOW_MS);
+
+    if (
+      settings.autoSwitchCdn &&
+      !cdnSwitching &&
+      cdnStallTimestamps.length >= CDN_STALL_THRESHOLD &&
+      autoCdnSwitchesCount < CDN_MAX_AUTO_SWITCHES &&
+      now - lastCdnSwitchAt >= CDN_AUTO_SWITCH_COOLDOWN_MS
+    ) {
+      const api = getPlayerApi();
+      if (api && !isUserInDvr(api)) {
+        autoCdnSwitchesCount++;
+        switchCdnServer(false);
+      }
+    }
+  }
 
   let trackedVideoEl = null;
   function bindVideoListeners(video) {
     if (!video || video === trackedVideoEl) return;
     trackedVideoEl = video;
     const onStall = () => {
-      if (!settings.antiLag || video.paused || video.seeking) return;
+      if (video.paused || video.seeking) return;
+      recordCdnStall(video);
+      if (!settings.antiLag) return;
       const now = Date.now();
       if (now - lastReloadAt < 5000) return;
       if (now - lastStallAt < 4000) return;
@@ -1023,6 +1350,7 @@
 
   function resetPlayerState(el) {
     trackedPlayerEl = el;
+    playerInitAt = Date.now();
     originalLlTuning = null;
     currentTargetOffsetMs = settings.targetOffsetMs;
     lastStallAt = 0;
@@ -1038,6 +1366,11 @@
     displayedLag = null;
     lastLagDisplayAt = 0;
     lagWindowSamples = [];
+    cdnStallTimestamps = [];
+    lastCdnStallRecordedAt = 0;
+    autoCdnSwitchesCount = 0;
+    cdnFeedbackText = '';
+    cdnFeedbackUntil = 0;
   }
 
   function getTrackHeight(track) {
@@ -1461,6 +1794,10 @@
     const compEnabled = isCompressorEnabledForCurrentChannel();
     const compLabel = chKey ? `Компрессор (${chKey})` : 'Компрессор звука';
     const bonusSuffix = claimedBonusesCount > 0 ? ` · Бонусов: ${claimedBonusesCount}` : '';
+    const rttSuffix = typeof lastStatusInfo.rttMs === 'number' ? ` · ${lastStatusInfo.rttMs} мс` : '';
+    const cdnLine = (cdnFeedbackText && Date.now() < cdnFeedbackUntil)
+      ? cdnFeedbackText
+      : `${shortHostName(lastStatusInfo.cdnHost)}${rttSuffix}`;
     const noiseActiveCount = [
       settings.hideWelcome,
       settings.hideNewMember,
@@ -1516,6 +1853,17 @@
               </div>
             </div>
           ` : ''}
+
+          <div class="vkle-row">
+            <span>Авто-смена плохого CDN</span>
+            <button type="button" class="vkle-switch" data-key="autoSwitchCdn" role="switch" aria-checked="${settings.autoSwitchCdn}"></button>
+          </div>
+          <div class="vkle-tree">
+            <div class="vkle-subrow">
+              <span class="vkle-cdn-info" title="${lastStatusInfo.cdnHost || 'CDN не определён'}">${cdnLine}</span>
+              <button type="button" class="vkle-action-btn" data-action="switchCdn"${cdnSwitching ? ' disabled' : ''}>${cdnSwitching ? 'Поиск...' : 'Сменить CDN'}</button>
+            </div>
+          </div>
 
           <div class="vkle-row">
             <span>Качество видео</span>
@@ -1702,6 +2050,10 @@
         }
         return;
       }
+      if (e.target.closest('[data-action="switchCdn"]')) {
+        switchCdnServer(true);
+        return;
+      }
       if (e.target.closest('[data-action="reset"]')) {
         settings = { ...DEFAULT_SETTINGS };
         setCompressorForCurrentChannel(false);
@@ -1873,6 +2225,12 @@
       try {
         const curQ = api.info.currentQuality$?.getValue?.();
         if (curQ) lastStatusInfo.quality = curQ;
+        const curHost = getCurrentCdnHost(api);
+        if (curHost) lastStatusInfo.cdnHost = curHost;
+        const rtt = api.info.rttEstimation$?.getValue?.();
+        if (typeof rtt === 'number' && Number.isFinite(rtt) && rtt > 0) {
+          lastStatusInfo.rttMs = Math.round(rtt > 10 ? rtt : rtt * 1000);
+        }
       } catch (e) {}
     }
 
@@ -1884,6 +2242,9 @@
 
     const lag = getLag(api, video);
     const bufAhead = getBufferedAhead(video, api);
+    if (video && bufAhead !== null && bufAhead < 0.5 && video.readyState < 3) {
+      recordCdnStall(video);
+    }
     const bar = document.fullscreenElement ? null : getChatTopBar();
 
     if (typeof lag !== 'number' || Number.isNaN(lag)) {
@@ -1947,6 +2308,14 @@
         const bonusSuffix = claimedBonusesCount > 0 ? ` · Бонусов: ${claimedBonusesCount}` : '';
         statusEl.textContent = `Буфер: ${bufText} · Цель: ${(currentTargetOffsetMs / 1000).toFixed(1)} с · ${lastStatusInfo.quality} · ${lastStatusInfo.mode}${bonusSuffix}`;
       }
+      const cdnInfoEl = menu.querySelector('.vkle-cdn-info');
+      if (cdnInfoEl) {
+        const rttSuffix = typeof lastStatusInfo.rttMs === 'number' ? ` · ${lastStatusInfo.rttMs} мс` : '';
+        cdnInfoEl.textContent = (cdnFeedbackText && Date.now() < cdnFeedbackUntil)
+          ? cdnFeedbackText
+          : `${shortHostName(lastStatusInfo.cdnHost)}${rttSuffix}`;
+        cdnInfoEl.title = lastStatusInfo.cdnHost || 'CDN не определён';
+      }
       positionSettingsMenu(menu, badge);
     }
 
@@ -1959,9 +2328,10 @@
     const dvrHint = isUserInDvr(api) ? ' [DVR]' : '';
     const antiLagTxt = settings.antiLag ? `ВКЛ (${(currentTargetOffsetMs / 1000).toFixed(1)} с)` : 'ВЫКЛ';
     const reloadTxt = settings.autoReload ? `>${effectiveReloadThresholdS} с` : 'ВЫКЛ';
+    const cdnTxt = lastStatusInfo.cdnHost ? ` | CDN: ${shortHostName(lastStatusInfo.cdnHost)}` : '';
     badge.querySelector('.vklm-main').title =
       `Лаг: ${lag > LAG_DISPLAY_CAP ? `>${LAG_DISPLAY_CAP}` : lag.toFixed(1)} с | ` +
-      `Буфер: ${bufText} | Скорость: ${formatRate(rate)}${dvrHint}\n` +
+      `Буфер: ${bufText} | Скорость: ${formatRate(rate)}${cdnTxt}${dvrHint}\n` +
       `Антилаг: ${antiLagTxt} | Авторелоад: ${reloadTxt}\n` +
       `ЛКМ — мягкий ресинк к лайву | ⚙ / ПКМ — настройки`;
   }
