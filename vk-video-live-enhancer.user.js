@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.12
-// @description  VK Video Live Enhancer: антилаг (4.0 с) + анти-фриз 0.9x, авто-смена CDN, авторелоад (>10 с), выбор качества, постримовые компрессор и усиление голоса (Мягкое/Сильное), авто-сбор баллов, inline-таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
+// @version      6.13
+// @description  VK Video Live Enhancer: переключатель Low Latency, антилаг (4.0 с) + анти-фриз 0.9x, авто-смена CDN, авторелоад (>10 с), выбор качества, постримовые компрессор и усиление голоса, авто-сбор баллов, inline-таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -78,9 +78,10 @@
   ];
   const VALID_QUALITY_VALUES = new Set(QUALITY_OPTIONS.map((o) => o.value));
 
-  const SETTINGS_SCHEMA_VERSION = 7;
+  const SETTINGS_SCHEMA_VERSION = 8;
   const DEFAULT_SETTINGS = {
     schemaVersion: SETTINGS_SCHEMA_VERSION,
+    lowLatency: true,
     antiLag: true,
     antiStutterSlowdown: true,
     targetOffsetMs: 4000,
@@ -114,6 +115,7 @@
       if (raw) {
         const parsed = JSON.parse(raw);
         const schema = parsed.schemaVersion || 1;
+        if (typeof parsed.lowLatency === 'boolean') out.lowLatency = parsed.lowLatency;
         if (typeof parsed.antiLag === 'boolean') out.antiLag = parsed.antiLag;
         if (typeof parsed.antiStutterSlowdown === 'boolean') out.antiStutterSlowdown = parsed.antiStutterSlowdown;
         if (typeof parsed.autoReload === 'boolean') out.autoReload = parsed.autoReload;
@@ -1580,16 +1582,21 @@
   }
 
   function enforceLowLatencyOnce(api) {
-    if (!settings.antiLag) return;
     if (lowLatencyEnforcedForEl === api.el) return;
     try {
       const isLive = api.info.isLive$?.getValue?.();
       if (isLive === undefined) return;
-      if (isLive && api.desiredState?.isLowLatency?.getState?.() === false) {
-        if (typeof api.player.setLiveLowLatency === 'function') {
-          api.player.setLiveLowLatency(true);
-        } else if (typeof api.desiredState.isLowLatency.setState === 'function') {
-          api.desiredState.isLowLatency.setState(true);
+      if (isLive) {
+        const want = !!settings.lowLatency;
+        const current = api.desiredState?.isLowLatency?.getState?.();
+        if (current !== want) {
+          if (typeof api.player.setLiveLowLatency === 'function') {
+            api.player.setLiveLowLatency(want);
+          } else if (typeof api.desiredState?.isLowLatency?.setState === 'function') {
+            api.desiredState.isLowLatency.setState(want);
+          } else if (typeof api.el?.setLiveLowLatency === 'function') {
+            api.el.setLiveLowLatency(want);
+          }
         }
       }
       lowLatencyEnforcedForEl = api.el;
@@ -1983,6 +1990,11 @@
       ${uiExpanded.player ? `
         <div class="vkle-section-body">
           <div class="vkle-row">
+            <span title="Режим низкой задержки плеера VK (DASH LL-CMAF). Выключение переводит на обычные сегменты — помогает при обрывах на проблемных CDN">Низкая задержка (LL)</span>
+            <button type="button" class="vkle-switch" data-key="lowLatency" role="switch" aria-checked="${settings.lowLatency}"></button>
+          </div>
+
+          <div class="vkle-row">
             <span>Умный антилаг</span>
             <button type="button" class="vkle-switch" data-key="antiLag" role="switch" aria-checked="${settings.antiLag}"></button>
           </div>
@@ -2163,7 +2175,7 @@
     if (changedKey === 'preferredQuality' || changedKey === 'reset') {
       qualityEnforcedForEl = null;
     }
-    if (changedKey === 'antiLag' && settings.antiLag) {
+    if (changedKey === 'lowLatency' || changedKey === 'reset') {
       lowLatencyEnforcedForEl = null;
     }
     if (changedKey === 'lagDisplayIntervalS' || changedKey === 'reset') {
