@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.11
-// @description  VK Video Live Enhancer: авто-смена плохого CDN + ручная кнопка, иерархическое меню, плавный антилаг (4.0 с), авторелоад (>10 с), выбор качества, постримовый компрессор, авто-сбор баллов, inline-таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
+// @version      6.12
+// @description  VK Video Live Enhancer: антилаг (4.0 с) + анти-фриз 0.9x, авто-смена CDN, авторелоад (>10 с), выбор качества, постримовые компрессор и усиление голоса (Мягкое/Сильное), авто-сбор баллов, inline-таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -16,9 +16,10 @@
   const MENU_ID = 'vk-live-enhancer-menu';
   const STYLE_ID = 'vk-lag-monitor-style';
   const STORAGE_SETTINGS_KEY = 'vkle_settings_v1';
-  const STORAGE_COMPRESSOR_KEY = 'vkle_compressor_channels_v1';
+  const STORAGE_AUDIO_KEY = 'vkle_audio_channels_v1';
+  const LEGACY_COMPRESSOR_KEY = 'vkle_compressor_channels_v1';
   const LEGACY_AUTO_KEY = 'vklm_auto_enabled';
-  const COMPRESSOR_CHANNELS_MAX = 300;
+  const AUDIO_CHANNELS_MAX = 300;
   const BONUS_CLAIM_COOLDOWN_MS = 5000;
 
   // Потолок адекватности: выше него лаг всё равно нечитаем для человека (и во
@@ -43,7 +44,8 @@
   // просадке буфера между тиками движок VK никогда не сбрасывал скорость в 0.85x.
   const CATCHUP_SPEEDUP_NORMAL = 0.08; // 1.08x при небольшом отставании
   const CATCHUP_SPEEDUP_FAST = 0.10;   // 1.10x при лаге > 6 с
-  const CATCHUP_SLOWDOWN = 0.05;       // 0.95x при просадке буфера ниже цели
+  const CATCHUP_SLOWDOWN = 0.05;       // 0.95x при обычной просадке буфера
+  const CATCHUP_SLOWDOWN_EMERGENCY = 0.10; // 0.90x анти-фриз при критически малом буфере
   const CATCHUP_FAST_CUSHION_MS = 600;
 
   // Параметры авторелоада.
@@ -76,10 +78,11 @@
   ];
   const VALID_QUALITY_VALUES = new Set(QUALITY_OPTIONS.map((o) => o.value));
 
-  const SETTINGS_SCHEMA_VERSION = 6;
+  const SETTINGS_SCHEMA_VERSION = 7;
   const DEFAULT_SETTINGS = {
     schemaVersion: SETTINGS_SCHEMA_VERSION,
     antiLag: true,
+    antiStutterSlowdown: true,
     targetOffsetMs: 4000,
     autoReload: true,
     reloadThresholdS: 10,
@@ -112,6 +115,7 @@
         const parsed = JSON.parse(raw);
         const schema = parsed.schemaVersion || 1;
         if (typeof parsed.antiLag === 'boolean') out.antiLag = parsed.antiLag;
+        if (typeof parsed.antiStutterSlowdown === 'boolean') out.antiStutterSlowdown = parsed.antiStutterSlowdown;
         if (typeof parsed.autoReload === 'boolean') out.autoReload = parsed.autoReload;
         if (typeof parsed.autoSwitchCdn === 'boolean') out.autoSwitchCdn = parsed.autoSwitchCdn;
         if (typeof parsed.preferredQuality === 'string' && VALID_QUALITY_VALUES.has(parsed.preferredQuality)) {
@@ -163,53 +167,85 @@
     } catch (e) {}
   }
 
-  // Постримовое (per-channel) хранение состояния аудио-компрессора: по умолчанию выключен.
+  // Постримовое (per-channel) хранение аудио-настроек (компрессор + усиление голоса).
+  // По умолчанию оба выключены, мигрирует старый vkle_compressor_channels_v1.
+  const DEFAULT_CHANNEL_AUDIO = {
+    compressor: false,
+    voiceBoost: false,
+    voiceStrength: 'soft', // 'soft' | 'strong'
+  };
+
   function getChannelKey() {
     const seg = (location.pathname || '').split('/').filter(Boolean)[0];
     return seg ? seg.toLowerCase() : null;
   }
 
-  function loadCompressorMap() {
-    try {
-      const raw = localStorage.getItem(STORAGE_COMPRESSOR_KEY);
-      if (!raw) return {};
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-    } catch (e) {
-      return {};
-    }
+  function normalizeChannelAudio(raw) {
+    if (!raw || typeof raw !== 'object') return { ...DEFAULT_CHANNEL_AUDIO };
+    return {
+      compressor: !!raw.compressor,
+      voiceBoost: !!raw.voiceBoost,
+      voiceStrength: raw.voiceStrength === 'strong' ? 'strong' : 'soft',
+    };
   }
 
-  function saveCompressorMap(map) {
+  function loadAudioMap() {
+    const result = {};
+    try {
+      const raw = localStorage.getItem(STORAGE_AUDIO_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed)) {
+            result[k] = normalizeChannelAudio(v);
+          }
+          return result;
+        }
+      }
+      // Плавная миграция со старого per-channel ключа компрессора (v6.7–6.11)
+      const legacyRaw = localStorage.getItem(LEGACY_COMPRESSOR_KEY);
+      if (legacyRaw) {
+        const legacy = JSON.parse(legacyRaw);
+        if (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) {
+          for (const [k, v] of Object.entries(legacy)) {
+            if (v) result[k] = { ...DEFAULT_CHANNEL_AUDIO, compressor: true };
+          }
+        }
+      }
+    } catch (e) {}
+    return result;
+  }
+
+  function saveAudioMap(map) {
     try {
       const keys = Object.keys(map);
-      if (keys.length > COMPRESSOR_CHANNELS_MAX) {
+      if (keys.length > AUDIO_CHANNELS_MAX) {
         const trimmed = {};
-        for (const k of keys.slice(keys.length - COMPRESSOR_CHANNELS_MAX)) trimmed[k] = map[k];
-        localStorage.setItem(STORAGE_COMPRESSOR_KEY, JSON.stringify(trimmed));
+        for (const k of keys.slice(keys.length - AUDIO_CHANNELS_MAX)) trimmed[k] = map[k];
+        localStorage.setItem(STORAGE_AUDIO_KEY, JSON.stringify(trimmed));
       } else {
-        localStorage.setItem(STORAGE_COMPRESSOR_KEY, JSON.stringify(map));
+        localStorage.setItem(STORAGE_AUDIO_KEY, JSON.stringify(map));
       }
     } catch (e) {}
   }
 
-  let compressorMap = loadCompressorMap();
+  let channelAudioMap = loadAudioMap();
 
-  function isCompressorEnabledForCurrentChannel() {
+  function getChannelAudio() {
     const ch = getChannelKey();
-    return ch ? !!compressorMap[ch] : false;
+    if (!ch || !channelAudioMap[ch]) return { ...DEFAULT_CHANNEL_AUDIO };
+    return normalizeChannelAudio(channelAudioMap[ch]);
   }
 
-  function setCompressorForCurrentChannel(enabled) {
+  function updateChannelAudio(patch) {
     const ch = getChannelKey();
     if (!ch) return;
-    if (enabled) {
-      delete compressorMap[ch];
-      compressorMap[ch] = true;
-    } else {
-      delete compressorMap[ch];
+    const next = normalizeChannelAudio({ ...getChannelAudio(), ...patch });
+    delete channelAudioMap[ch];
+    if (next.compressor || next.voiceBoost || next.voiceStrength !== 'soft') {
+      channelAudioMap[ch] = next;
     }
-    saveCompressorMap(compressorMap);
+    saveAudioMap(channelAudioMap);
   }
 
   let settings = loadSettings();
@@ -812,11 +848,36 @@
     chatObserver.observe(container, { childList: true, subtree: true });
   }
 
-  // --- Аудио-компрессор (Web Audio API, состояние хранится отдельно для каждого канала) ---
-  // Не перехватываем <video>, пока компрессор ни разу не включался — при выключенном
-  // состоянии звук идёт нативно без вмешательства. После первого включения переключаемся
-  // между цепочкой компрессора и чистым bypass (gain = 1.0).
+  // --- Аудио-движок (Web Audio API): постримовые Компрессор + Усиление голоса ---
+  // Не перехватываем <video>, пока оба режима выключены — нативный звук остаётся
+  // полностью нетронутым. После первого включения переключаем граф без щелчков:
+  // bypass (gain 1.0) | voiceEQ -> limiter | compressor -> makeup -> limiter | оба вместе.
   const videoAudioGraphs = new WeakMap();
+
+  const VOICE_PRESETS = {
+    soft: {
+      hpFreq: 100,
+      presenceFreq: 2500,
+      presenceQ: 0.9,
+      presenceGain: 4.5,
+      clarityFreq: 4500,
+      clarityQ: 1.1,
+      clarityGain: 1.5,
+      deEssGain: -1.5,
+      voiceGain: 1.15,
+    },
+    strong: {
+      hpFreq: 130,
+      presenceFreq: 2400,
+      presenceQ: 0.85,
+      presenceGain: 7.5,
+      clarityFreq: 4200,
+      clarityQ: 1.0,
+      clarityGain: 3.0,
+      deEssGain: -3.0,
+      voiceGain: 1.32,
+    },
+  };
 
   function getOrCreateAudioGraph(video) {
     let graph = videoAudioGraphs.get(video);
@@ -827,6 +888,29 @@
       const ctx = new AudioCtx();
       const source = ctx.createMediaElementSource(video);
 
+      // Цепочка голосового эквалайзера (срез гула + подъём речи + смягчение сибилянтов).
+      const hpFilter = ctx.createBiquadFilter();
+      hpFilter.type = 'highpass';
+      hpFilter.Q.value = 0.7;
+
+      const presenceFilter = ctx.createBiquadFilter();
+      presenceFilter.type = 'peaking';
+
+      const clarityFilter = ctx.createBiquadFilter();
+      clarityFilter.type = 'peaking';
+
+      const deEssFilter = ctx.createBiquadFilter();
+      deEssFilter.type = 'highshelf';
+      deEssFilter.frequency.value = 8500;
+
+      const voiceGain = ctx.createGain();
+
+      hpFilter.connect(presenceFilter);
+      presenceFilter.connect(clarityFilter);
+      clarityFilter.connect(deEssFilter);
+      deEssFilter.connect(voiceGain);
+
+      // Цепочка компрессора.
       const compressor = ctx.createDynamicsCompressor();
       compressor.threshold.value = -24;
       compressor.knee.value = 18;
@@ -835,25 +919,36 @@
       compressor.release.value = 0.2;
 
       const makeup = ctx.createGain();
-      makeup.gain.value = 1.6;
+      makeup.gain.value = 1.55;
+      compressor.connect(makeup);
 
-      // Мягкий защитный лимитер после makeup-усиления, чтобы не было клиппинга на криках.
+      // Защитный выходной лимитер (не даёт клиппинга даже при сильном усилении голоса).
       const limiter = ctx.createDynamicsCompressor();
       limiter.threshold.value = -1.5;
       limiter.knee.value = 0;
       limiter.ratio.value = 20;
       limiter.attack.value = 0.001;
       limiter.release.value = 0.05;
+      limiter.connect(ctx.destination);
 
       const bypass = ctx.createGain();
       bypass.gain.value = 1.0;
-
-      compressor.connect(makeup);
-      makeup.connect(limiter);
-      limiter.connect(ctx.destination);
       bypass.connect(ctx.destination);
 
-      graph = { ctx, source, compressor, bypass, active: null };
+      graph = {
+        ctx,
+        source,
+        hpFilter,
+        presenceFilter,
+        clarityFilter,
+        deEssFilter,
+        voiceGain,
+        compressor,
+        makeup,
+        limiter,
+        bypass,
+        routeSig: '',
+      };
       videoAudioGraphs.set(video, graph);
       return graph;
     } catch (e) {
@@ -861,28 +956,54 @@
     }
   }
 
-  function syncAudioCompressor(video) {
+  function syncAudioProcessing(video) {
     if (!video) return;
-    const enabled = isCompressorEnabledForCurrentChannel();
+    const audio = getChannelAudio();
+    const anyEnabled = audio.compressor || audio.voiceBoost;
     const existing = videoAudioGraphs.get(video);
-    if (!enabled && !existing) return;
+    if (!anyEnabled && !existing) return;
 
     const graph = existing || getOrCreateAudioGraph(video);
     if (!graph) return;
     if (graph.ctx.state === 'suspended') {
       graph.ctx.resume().catch(() => {});
     }
-    if (graph.active === enabled) return;
 
-    try {
-      graph.source.disconnect();
-    } catch (e) {}
-    if (enabled) {
+    const sig = `${audio.compressor ? 1 : 0}:${audio.voiceBoost ? audio.voiceStrength : 0}`;
+    if (graph.routeSig === sig) return;
+
+    // Применяем параметры голосового пресета.
+    const preset = VOICE_PRESETS[audio.voiceStrength] || VOICE_PRESETS.soft;
+    graph.hpFilter.frequency.value = preset.hpFreq;
+    graph.presenceFilter.frequency.value = preset.presenceFreq;
+    graph.presenceFilter.Q.value = preset.presenceQ;
+    graph.presenceFilter.gain.value = preset.presenceGain;
+    graph.clarityFilter.frequency.value = preset.clarityFreq;
+    graph.clarityFilter.Q.value = preset.clarityQ;
+    graph.clarityFilter.gain.value = preset.clarityGain;
+    graph.deEssFilter.gain.value = preset.deEssGain;
+    graph.voiceGain.gain.value = preset.voiceGain;
+    // Когда включены оба сразу, чуть снижаем makeup компрессора, чтобы не пережимать лимитер.
+    graph.makeup.gain.value = audio.voiceBoost ? 1.35 : 1.55;
+
+    try { graph.source.disconnect(); } catch (e) {}
+    try { graph.voiceGain.disconnect(); } catch (e) {}
+    try { graph.makeup.disconnect(); } catch (e) {}
+
+    if (audio.voiceBoost && audio.compressor) {
+      graph.source.connect(graph.hpFilter);
+      graph.voiceGain.connect(graph.compressor);
+      graph.makeup.connect(graph.limiter);
+    } else if (audio.voiceBoost) {
+      graph.source.connect(graph.hpFilter);
+      graph.voiceGain.connect(graph.limiter);
+    } else if (audio.compressor) {
       graph.source.connect(graph.compressor);
+      graph.makeup.connect(graph.limiter);
     } else {
       graph.source.connect(graph.bypass);
     }
-    graph.active = enabled;
+    graph.routeSig = sig;
   }
 
   // --- Авто-сбор баллов канала (сундучки / бонусные дропы в чате) ---
@@ -1033,6 +1154,8 @@
   let consecutiveHighReloads = 0;
   let pendingReloadCheckAt = 0;
   let fallbackCatchupActive = false;
+  let fallbackSlowdownActive = false;
+  let antiStutterActive = false;
   let lastStatusInfo = { bufAhead: null, mode: '—', quality: '—', cdnHost: '', rttMs: null };
   let displayedLag = null;
   let lastLagDisplayAt = 0;
@@ -1363,6 +1486,8 @@
     consecutiveHighReloads = 0;
     pendingReloadCheckAt = 0;
     fallbackCatchupActive = false;
+    fallbackSlowdownActive = false;
+    antiStutterActive = false;
     displayedLag = null;
     lastLagDisplayAt = 0;
     lagWindowSamples = [];
@@ -1633,21 +1758,41 @@
     // 2) Умный антилаг / автодогон (независимый переключатель).
     if (!settings.antiLag) {
       restoreNativeTuning(api);
-      if (fallbackCatchupActive) {
+      antiStutterActive = false;
+      if (fallbackCatchupActive || fallbackSlowdownActive) {
         video.playbackRate = 1.0;
         fallbackCatchupActive = false;
+        fallbackSlowdownActive = false;
       }
       lastStatusInfo = { ...lastStatusInfo, bufAhead, mode: 'выкл' };
       return;
     }
 
     if (pausedOrDvr) {
-      if (fallbackCatchupActive) {
+      antiStutterActive = false;
+      if (fallbackCatchupActive || fallbackSlowdownActive) {
         video.playbackRate = 1.0;
         fallbackCatchupActive = false;
+        fallbackSlowdownActive = false;
       }
       lastStatusInfo = { ...lastStatusInfo, bufAhead, mode: isUserInDvr(api) ? 'DVR' : 'пауза' };
       return;
+    }
+
+    // Анти-фриз замедление до 0.90x при критически малом буфере (с гистерезисом):
+    // при цели 4.0 с включается ниже 1.8 с и отпускает на >= 2.4 с; при низких целях
+    // адаптируется как 55% от цели, чтобы не конфликтовать с целевым буфером.
+    const targetSec = currentTargetOffsetMs / 1000;
+    const stutterEngageS = Math.min(1.8, Math.max(0.9, targetSec * 0.55));
+    const stutterReleaseS = Math.min(targetSec, stutterEngageS + 0.6);
+    if (settings.antiStutterSlowdown && bufAhead !== null && now - lastReloadAt > 3000) {
+      if (!antiStutterActive && bufAhead < stutterEngageS) {
+        antiStutterActive = true;
+      } else if (antiStutterActive && bufAhead >= stutterReleaseS) {
+        antiStutterActive = false;
+      }
+    } else {
+      antiStutterActive = false;
     }
 
     // Адаптивная защита от голодания буфера + backoff интервала возврата цели вниз
@@ -1677,7 +1822,8 @@
 
     if (nativeLlActive) {
       fallbackCatchupActive = false;
-      lastStatusInfo = { ...lastStatusInfo, bufAhead, mode: 'LL-CMAF' };
+      fallbackSlowdownActive = false;
+      lastStatusInfo = { ...lastStatusInfo, bufAhead, mode: antiStutterActive ? 'LL 0.9x' : 'LL-CMAF' };
       const smoothedMs = engine?.liveBuffer?.smoothed$?.getValue?.();
       const currentBufMs = typeof smoothedMs === 'number'
         ? smoothedMs
@@ -1694,9 +1840,11 @@
 
       ll.maxTargetOffset = currentTargetOffsetMs;
       ll.maxTargetOffsetDeviation = deviationMs;
-      // Включаем 1.08x–1.10x только когда буфер уверенно выше цели + deviation + 600 мс,
-      // иначе держим 0.05 (мягкие 1.05x / 0.95x без риска скачка в 0.85x–0.90x между тиками).
-      if (currentBufMs > currentTargetOffsetMs + deviationMs + CATCHUP_FAST_CUSHION_MS) {
+      if (antiStutterActive && currentBufMs < currentTargetOffsetMs) {
+        // Аварийное замедление 0.90x (в рамках манифеста min="0.9") — буфер отрастает в 2 раза быстрее.
+        ll.playbackCatchupSpeedup = CATCHUP_SLOWDOWN_EMERGENCY;
+      } else if (currentBufMs > currentTargetOffsetMs + deviationMs + CATCHUP_FAST_CUSHION_MS) {
+        // Включаем 1.08x–1.10x только когда буфер уверенно выше цели + deviation + 600 мс.
         ll.playbackCatchupSpeedup = lag > 6 ? CATCHUP_SPEEDUP_FAST : CATCHUP_SPEEDUP_NORMAL;
       } else {
         ll.playbackCatchupSpeedup = CATCHUP_SLOWDOWN;
@@ -1705,14 +1853,26 @@
     }
 
     // Фоллбэк для стримов без активного DASH_LIVE_CMAF low-latency.
-    lastStatusInfo = { ...lastStatusInfo, bufAhead, mode: 'fallback' };
+    lastStatusInfo = { ...lastStatusInfo, bufAhead, mode: antiStutterActive ? '0.9x' : 'fallback' };
     const targetS = Math.max(1.8, currentTargetOffsetMs / 1000);
     if (video.readyState < 3 || bufAhead === null) {
-      if (fallbackCatchupActive) {
+      if (fallbackCatchupActive || fallbackSlowdownActive) {
         video.playbackRate = 1.0;
         fallbackCatchupActive = false;
+        fallbackSlowdownActive = false;
       }
       return;
+    }
+
+    if (antiStutterActive) {
+      fallbackCatchupActive = false;
+      fallbackSlowdownActive = true;
+      if (Math.abs(video.playbackRate - 0.9) > 0.01) video.playbackRate = 0.9;
+      return;
+    }
+    if (fallbackSlowdownActive) {
+      video.playbackRate = 1.0;
+      fallbackSlowdownActive = false;
     }
 
     if (!fallbackCatchupActive) {
@@ -1758,6 +1918,7 @@
   // --- Поповер настроек (иерархическое меню) ---
   const uiExpanded = {
     player: true,
+    audio: false,
     chat: true,
     noise: false,
   };
@@ -1791,8 +1952,9 @@
     const bufText = lastStatusInfo.bufAhead !== null ? `${lastStatusInfo.bufAhead.toFixed(1)} с` : '—';
     const curTargetText = `${(currentTargetOffsetMs / 1000).toFixed(1)} с`;
     const chKey = getChannelKey();
-    const compEnabled = isCompressorEnabledForCurrentChannel();
-    const compLabel = chKey ? `Компрессор (${chKey})` : 'Компрессор звука';
+    const chAudio = getChannelAudio();
+    const audioActiveCount = (chAudio.compressor ? 1 : 0) + (chAudio.voiceBoost ? 1 : 0);
+    const audioTitle = chKey ? `Звук (${chKey})` : 'Звук канала';
     const bonusSuffix = claimedBonusesCount > 0 ? ` · Бонусов: ${claimedBonusesCount}` : '';
     const rttSuffix = typeof lastStatusInfo.rttMs === 'number' ? ` · ${lastStatusInfo.rttMs} мс` : '';
     const cdnLine = (cdnFeedbackText && Date.now() < cdnFeedbackUntil)
@@ -1833,6 +1995,10 @@
                   <span class="vkle-step-val">${(settings.targetOffsetMs / 1000).toFixed(1)} с</span>
                   <button type="button" class="vkle-step-btn" data-step="targetOffsetMs" data-delta="200">+</button>
                 </div>
+              </div>
+              <div class="vkle-subrow">
+                <span title="При падении буфера <1.8 с (или <55% цели) замедляет видео до 0.90x до восстановления, чтобы убрать заикания">Анти-фриз (0.9x)</span>
+                <button type="button" class="vkle-switch" data-key="antiStutterSlowdown" role="switch" aria-checked="${settings.antiStutterSlowdown}"></button>
               </div>
             </div>
           ` : ''}
@@ -1879,9 +2045,35 @@
           </div>
 
           <div class="vkle-row">
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="Выравнивание громкости через Web Audio API (сохраняется отдельно для каждого канала)">${compLabel}</span>
-            <button type="button" class="vkle-switch" data-channel-key="compressor" role="switch" aria-checked="${compEnabled}"></button>
+            <span class="vkle-group-toggle" data-collapse="audio" title="Настройки звука сохраняются отдельно для каждого канала">
+              <span class="vkle-caret">${uiExpanded.audio ? '▾' : '▸'}</span>
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${audioTitle}</span>
+              <span class="vkle-count">${audioActiveCount}/2</span>
+            </span>
           </div>
+          ${uiExpanded.audio ? `
+            <div class="vkle-tree">
+              <div class="vkle-subrow">
+                <span title="Выравнивание тихих и громких звуков через Web Audio API">Компрессор</span>
+                <button type="button" class="vkle-switch" data-channel-key="compressor" role="switch" aria-checked="${chAudio.compressor}"></button>
+              </div>
+              <div class="vkle-subrow">
+                <span title="Частотный акцент речи (срез гула + подъём 2.4 кГц + лимитер)">Усиление голоса</span>
+                <button type="button" class="vkle-switch" data-channel-key="voiceBoost" role="switch" aria-checked="${chAudio.voiceBoost}"></button>
+              </div>
+              ${chAudio.voiceBoost ? `
+                <div class="vkle-tree">
+                  <div class="vkle-subrow">
+                    <span>Сила</span>
+                    <div class="vkle-seg">
+                      <button type="button" class="vkle-seg-btn ${chAudio.voiceStrength === 'soft' ? 'vkle-seg-active' : ''}" data-channel-seg="voiceStrength" data-val="soft">Мягкое</button>
+                      <button type="button" class="vkle-seg-btn ${chAudio.voiceStrength === 'strong' ? 'vkle-seg-active' : ''}" data-channel-seg="voiceStrength" data-val="strong">Сильное</button>
+                    </div>
+                  </div>
+                </div>
+              ` : ''}
+            </div>
+          ` : ''}
         </div>
       ` : ''}
 
@@ -2007,8 +2199,13 @@
       const sw = e.target.closest('.vkle-switch');
       if (sw) {
         if (sw.dataset.channelKey === 'compressor') {
-          setCompressorForCurrentChannel(!isCompressorEnabledForCurrentChannel());
-          onSettingsChanged('compressor');
+          updateChannelAudio({ compressor: !getChannelAudio().compressor });
+          onSettingsChanged('audio');
+          return;
+        }
+        if (sw.dataset.channelKey === 'voiceBoost') {
+          updateChannelAudio({ voiceBoost: !getChannelAudio().voiceBoost });
+          onSettingsChanged('audio');
           return;
         }
         const key = sw.dataset.key;
@@ -2042,6 +2239,12 @@
       }
       const segBtn = e.target.closest('.vkle-seg-btn');
       if (segBtn) {
+        if (segBtn.dataset.channelSeg === 'voiceStrength') {
+          const val = segBtn.dataset.val === 'strong' ? 'strong' : 'soft';
+          updateChannelAudio({ voiceStrength: val });
+          onSettingsChanged('audio');
+          return;
+        }
         const key = segBtn.dataset.seg;
         const val = Number(segBtn.dataset.val);
         if (key === 'lagDisplayIntervalS' && (val === 1 || val === 5)) {
@@ -2056,7 +2259,7 @@
       }
       if (e.target.closest('[data-action="reset"]')) {
         settings = { ...DEFAULT_SETTINGS };
-        setCompressorForCurrentChannel(false);
+        updateChannelAudio({ ...DEFAULT_CHANNEL_AUDIO });
         onSettingsChanged('reset');
       }
     });
@@ -2237,7 +2440,7 @@
     const video = findDeep(document, 'video');
     if (video) {
       bindVideoListeners(video);
-      syncAudioCompressor(video);
+      syncAudioProcessing(video);
     }
 
     const lag = getLag(api, video);
