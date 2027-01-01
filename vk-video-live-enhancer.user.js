@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.14
+// @version      6.15
 // @description  VK Video Live Enhancer: подключение чата Twitch (мультичат с эмоутами Twitch+7TV и вкладка embed), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
@@ -1174,9 +1174,12 @@
 
   let twitchWs = null;
   let twitchWsChannel = '';
+  let twitchWsNick = '';
   let twitchWsState = 'off'; // 'off' | 'connecting' | 'connected' | 'reconnecting'
   let twitchReconnectTimer = null;
   let twitchReconnectDelay = 2000;
+  let twitchConnectedAt = 0;
+  let twitchAnnouncedChannel = '';
   let twitchViewOverride = null; // null | 'vk' (в режиме embed можно временно переключиться на вкладку VK без выгрузки iframe)
   let twitchActiveChannelKey = null;
   let multichatAutoScroll = true;
@@ -1541,6 +1544,7 @@
       twitchWs = null;
     }
     twitchWsChannel = '';
+    twitchWsNick = '';
     twitchWsState = 'off';
     updateTwitchStatusUi();
   }
@@ -1555,6 +1559,7 @@
     }
     disconnectTwitchWs();
     twitchWsChannel = channel;
+    twitchWsNick = `justinfan${10000 + Math.floor(Math.random() * 89999)}`;
     twitchWsState = 'connecting';
     updateTwitchStatusUi();
     load7tvGlobal();
@@ -1568,13 +1573,13 @@
       return;
     }
     twitchWs = ws;
+    const myNick = twitchWsNick;
 
     ws.onopen = () => {
       if (twitchWs !== ws) return;
-      twitchReconnectDelay = 2000;
       ws.send('CAP REQ :twitch.tv/tags twitch.tv/commands');
       ws.send('PASS SCHMOOPIIE');
-      ws.send(`NICK justinfan${10000 + Math.floor(Math.random() * 89999)}`);
+      ws.send(`NICK ${myNick}`);
       ws.send(`JOIN #${channel}`);
     };
 
@@ -1587,10 +1592,16 @@
           ws.send(line.replace('PING', 'PONG'));
           continue;
         }
-        if (line.includes(` JOIN #${channel}`)) {
+        // Срабатываем только на наш собственный JOIN (иначе на небольших каналах Twitch
+        // присылает JOIN других зрителей и сообщение «подключён» дублировалось бы).
+        if (line.startsWith(`:${myNick}!`) && line.includes(` JOIN #${channel}`)) {
           twitchWsState = 'connected';
+          twitchConnectedAt = Date.now();
           updateTwitchStatusUi();
-          appendMultichatSystemNote(`Twitch: подключён к #${channel}`);
+          if (twitchAnnouncedChannel !== channel) {
+            twitchAnnouncedChannel = channel;
+            appendMultichatSystemNote(`Twitch: подключён к #${channel}`);
+          }
           continue;
         }
         const parsed = parseIrcPrivmsg(line);
@@ -1599,8 +1610,10 @@
         if (parsed.type === 'privmsg') {
           if (twitchWsState !== 'connected') {
             twitchWsState = 'connected';
+            twitchConnectedAt = Date.now();
             updateTwitchStatusUi();
           }
+          twitchReconnectDelay = 2000;
           appendTwitchMessageToMultichat(parsed);
         }
       }
@@ -1614,6 +1627,9 @@
     ws.onclose = () => {
       if (twitchWs !== ws) return;
       twitchWs = null;
+      if (twitchConnectedAt && Date.now() - twitchConnectedAt > 15000) {
+        twitchReconnectDelay = 2000;
+      }
       const cfg = getChannelTwitch();
       if (cfg.mode !== 'merged' || cfg.channel !== channel) {
         twitchWsState = 'off';
@@ -1659,6 +1675,7 @@
       existing.parentElement?.classList.remove('vkle-has-twitch');
       existing.remove();
     }
+    twitchAnnouncedChannel = '';
     seenVkMcIds.clear();
   }
 
