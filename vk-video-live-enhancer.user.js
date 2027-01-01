@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.22
+// @version      6.23
 // @description  VK Video Live Enhancer: подключение чата Twitch (единый ввод и ответы в мультичате для Twitch/VK + вкладка embed без белой вспышки с ЧЧ:ММ:СС), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
@@ -3590,10 +3590,13 @@
   let stallCount = 0;
   let highLagStreak = 0;
   let lastReloadAt = 0;
+  let lastHardReloadAt = 0;
   let reloadLivePreviewUntil = 0;
   let effectiveReloadThresholdS = settings.reloadThresholdS;
   let consecutiveHighReloads = 0;
   let pendingReloadCheckAt = 0;
+  let userInDvr = false;
+  let lastKnownVideoTime = null;
   let fallbackCatchupActive = false;
   let fallbackSlowdownActive = false;
   let antiStutterActive = false;
@@ -3910,6 +3913,23 @@
     };
     video.addEventListener('waiting', onStall);
     video.addEventListener('stalled', onStall);
+    video.addEventListener('timeupdate', () => {
+      if (!video.seeking && Number.isFinite(video.currentTime)) {
+        lastKnownVideoTime = video.currentTime;
+      }
+    });
+    video.addEventListener('seeking', () => {
+      const now = Date.now();
+      if (now - lastReloadAt < 3500 || now - lastHardReloadAt < 4000 || now - lastCdnSwitchAt < 3500) return;
+      if (lastKnownVideoTime !== null && Number.isFinite(video.currentTime)) {
+        if (video.currentTime < lastKnownVideoTime - 3) {
+          userInDvr = true;
+        } else if (video.currentTime > lastKnownVideoTime + 3 && video.seekable && video.seekable.length) {
+          const sEnd = video.seekable.end(video.seekable.length - 1);
+          if (sEnd - video.currentTime < 6) userInDvr = false;
+        }
+      }
+    });
   }
 
   function resetPlayerState(el) {
@@ -3922,10 +3942,13 @@
     stallCount = 0;
     highLagStreak = 0;
     lastReloadAt = 0;
+    lastHardReloadAt = 0;
     reloadLivePreviewUntil = 0;
     effectiveReloadThresholdS = settings.reloadThresholdS;
     consecutiveHighReloads = 0;
     pendingReloadCheckAt = 0;
+    userInDvr = false;
+    lastKnownVideoTime = null;
     fallbackCatchupActive = false;
     fallbackSlowdownActive = false;
     antiStutterActive = false;
@@ -4073,12 +4096,22 @@
     return mediaBuf !== null ? mediaBuf : nativeVideoBuf;
   }
 
-  function isUserInDvr(api) {
+  // Определяем реальный DVR (когда зритель сам отмотал назад), не путая его с естественным
+  // отставанием стрима (при сталлах/0.9x VK сам переводит engine.isActiveLive$ в false, что
+  // раньше ошибочно отключало авторелоад при большом лаге).
+  function isUserInDvr(api, lag) {
+    if (!userInDvr) return false;
     try {
-      const engineActive = api?.engine?.isActiveLive$?.getValue?.();
-      if (engineActive === false) return true;
+      if (api?.engine?.isActiveLive$?.getValue?.() === true) {
+        userInDvr = false;
+        return false;
+      }
     } catch (e) {}
-    return false;
+    if (typeof lag === 'number' && lag < 5) {
+      userInDvr = false;
+      return false;
+    }
+    return true;
   }
 
   function restoreNativeTuning(api) {
@@ -4107,18 +4140,20 @@
     highLagStreak = 0;
     lastLagDisplayAt = 0;
     lagWindowSamples = [];
+    userInDvr = false;
     if (isManual) {
       effectiveReloadThresholdS = settings.reloadThresholdS;
       consecutiveHighReloads = 0;
       pendingReloadCheckAt = 0;
     } else {
-      pendingReloadCheckAt = now + 5000;
+      pendingReloadCheckAt = now + 6000;
     }
     pulseBadge();
 
     const api = getPlayerApi();
     const video = findDeep(document, 'video');
     const prevTime = video ? video.currentTime : null;
+    const lagBefore = getLag(api, video);
 
     try {
       if (api && api.actions && api.actions.switchToActiveLive) {
@@ -4129,31 +4164,53 @@
         if (api.engine && typeof api.engine.seekLive === 'function') {
           setTimeout(() => {
             try {
+              const curLag = getLag(getPlayerApi(), video);
               const stillSame = video && prevTime !== null && !video.seeking && Math.abs(video.currentTime - prevTime) < 0.8;
-              if (stillSame) {
+              const stillLagging = typeof curLag === 'number' && curLag > Math.max(settings.reloadThresholdS, 8);
+              if (stillSame || stillLagging) {
                 const res = api.engine.seekLive(0);
                 if (res && typeof res.catch === 'function') res.catch(() => {});
               }
             } catch (e) {}
           }, 200);
         }
-        // Страховка на случай, если и switchToActiveLive, и seekLive(0) не сдвинули playhead,
-        // а в video.seekable реально есть свежий край лайва впереди (> 6 с).
-        if (video) {
-          setTimeout(() => {
-            try {
-              if (!video.isConnected || video.paused || video.seeking) return;
-              if (video.seekable && video.seekable.length) {
-                const sEnd = video.seekable.end(video.seekable.length - 1);
-                const behind = sEnd - video.currentTime;
-                const curLag = getLag(getPlayerApi(), video);
-                if (behind > 6 && typeof curLag === 'number' && curLag > effectiveReloadThresholdS) {
-                  video.currentTime = Math.max(0, sEnd - 1.5);
-                }
+        // Через 1.4 с проверяем, реально ли упал лаг. Если ни switchToActiveLive(), ни seekLive(0)
+        // не сбросили отставание (типично при зависшем MPD/таймлайне на 18–35 с), прыгаем в край
+        // seekable или делаем горячий реконнект плеера через updatePlayer() без перезагрузки страницы и чата.
+        setTimeout(() => {
+          try {
+            const curApi = getPlayerApi();
+            const curVideo = findDeep(document, 'video');
+            if (!curVideo || !curVideo.isConnected || curVideo.paused) return;
+            const curLag = getLag(curApi, curVideo);
+            const threshold = Math.max(settings.reloadThresholdS, 8);
+            const stillHigh = typeof curLag === 'number' && curLag < LAG_SANITY_MAX && curLag > threshold;
+            const didDrop = typeof lagBefore === 'number' && typeof curLag === 'number' && (lagBefore - curLag) >= 4;
+            if (!stillHigh || didDrop) return;
+
+            if (curVideo.seekable && curVideo.seekable.length) {
+              const sEnd = curVideo.seekable.end(curVideo.seekable.length - 1);
+              if (sEnd - curVideo.currentTime > 4) {
+                curVideo.currentTime = Math.max(0, sEnd - 1.5);
+                return;
               }
-            } catch (e) {}
-          }, 1500);
-        }
+            }
+
+            const el = curApi?.el;
+            if (el && el.videoConfig && typeof el.updatePlayer === 'function') {
+              const t = Date.now();
+              if (isManual || t - lastHardReloadAt >= 25000) {
+                lastHardReloadAt = t;
+                lastReloadAt = t;
+                reloadLivePreviewUntil = t + RELOAD_LIVE_PREVIEW_MS;
+                if (!isManual) pendingReloadCheckAt = t + 6500;
+                qualityEnforcedForEl = null;
+                lowLatencyEnforcedForEl = null;
+                el.updatePlayer({ ...el.videoConfig });
+              }
+            }
+          } catch (e) {}
+        }, 1400);
         return;
       }
     } catch (e) {}
@@ -4199,11 +4256,11 @@
       }
     }
 
-    const pausedOrDvr = video.paused || video.ended || isUserInDvr(api);
+    const pausedOrDvr = video.paused || video.ended || isUserInDvr(api, lag);
 
     // 1) Авторелоад (независимый переключатель).
     // Не блокируем по bufAhead: у лайв-плеера VK буфер вперёд ограничен ~2-5 с даже
-    // когда стрим отстал на 18+ с. От бесконечных релоадов на каналах с высокой
+    // когда стрим отстал на 18–35 с. От бесконечных релоадов на каналах с высокой
     // базовой задержкой защищает адаптивный порог (consecutiveHighReloads >= 2).
     if (!settings.autoReload || pausedOrDvr || navigator.onLine === false) {
       highLagStreak = 0;
@@ -4237,18 +4294,18 @@
         fallbackCatchupActive = false;
         fallbackSlowdownActive = false;
       }
-      lastStatusInfo = { ...lastStatusInfo, bufAhead, mode: isUserInDvr(api) ? 'DVR' : 'пауза' };
+      lastStatusInfo = { ...lastStatusInfo, bufAhead, mode: isUserInDvr(api, lag) ? 'DVR' : 'пауза' };
       return;
     }
 
     // Анти-фриз замедление до 0.90x при критически малом буфере (с гистерезисом):
     // при цели 4.0 с включается ниже 1.8 с и отпускает на >= 2.4 с; при низких целях
-    // адаптируется как 55% от цели. Выключаем при лаге выше порога релоада, чтобы
-    // замедление не накручивало уже большой лаг ещё сильнее.
+    // адаптируется как 55% от цели. Выключаем при лаге выше порога релоада (берем именно
+    // пользовательский порог, а не задранный), чтобы замедление никогда не раздувало лаг.
     const targetSec = currentTargetOffsetMs / 1000;
     const stutterEngageS = Math.min(1.8, Math.max(0.9, targetSec * 0.55));
     const stutterReleaseS = Math.min(targetSec, stutterEngageS + 0.6);
-    const lagTooHighForSlowdown = typeof lag === 'number' && lag > effectiveReloadThresholdS;
+    const lagTooHighForSlowdown = typeof lag === 'number' && lag > settings.reloadThresholdS;
     if (settings.antiStutterSlowdown && !lagTooHighForSlowdown && bufAhead !== null && now - lastReloadAt > 3000) {
       if (!antiStutterActive && bufAhead < stutterEngageS) {
         antiStutterActive = true;
@@ -4257,6 +4314,11 @@
       }
     } else {
       antiStutterActive = false;
+    }
+
+    // Не позволяем плееру VK самому тормозить стрим до 0.9x, когда лаг уже выше порога релоада.
+    if (lagTooHighForSlowdown && video.readyState >= 3 && video.playbackRate < 0.99) {
+      video.playbackRate = 1.0;
     }
 
     // Адаптивная защита от голодания буфера + backoff интервала возврата цели вниз
@@ -4302,16 +4364,24 @@
       } catch (e) {}
       const deviationMs = Math.max(TARGET_OFFSET_DEVIATION_MIN_MS, Math.min(600, Math.round(segLenMs * 0.25)));
 
-      ll.maxTargetOffset = currentTargetOffsetMs;
-      ll.maxTargetOffsetDeviation = deviationMs;
-      if (antiStutterActive && currentBufMs < currentTargetOffsetMs) {
-        // Аварийное замедление 0.90x (в рамках манифеста min="0.9") — буфер отрастает в 2 раза быстрее.
-        ll.playbackCatchupSpeedup = CATCHUP_SLOWDOWN_EMERGENCY;
-      } else if (currentBufMs > currentTargetOffsetMs + deviationMs + CATCHUP_FAST_CUSHION_MS) {
-        // Включаем 1.08x–1.10x только когда буфер уверенно выше цели + deviation + 600 мс.
-        ll.playbackCatchupSpeedup = lag > 6 ? CATCHUP_SPEEDUP_FAST : CATCHUP_SPEEDUP_NORMAL;
+      if (lagTooHighForSlowdown) {
+        // При лаге > порога не просим плеер копить 4–6 с буфера (что включает 0.9x внутри VK),
+        // а поджимаем цель до минимума, чтобы он только ускорялся до момента релоада.
+        ll.maxTargetOffset = TARGET_OFFSET_MIN_LIMIT_MS;
+        ll.maxTargetOffsetDeviation = deviationMs;
+        ll.playbackCatchupSpeedup = CATCHUP_SPEEDUP_FAST;
       } else {
-        ll.playbackCatchupSpeedup = CATCHUP_SLOWDOWN;
+        ll.maxTargetOffset = currentTargetOffsetMs;
+        ll.maxTargetOffsetDeviation = deviationMs;
+        if (antiStutterActive && currentBufMs < currentTargetOffsetMs) {
+          // Аварийное замедление 0.90x (в рамках манифеста min="0.9") — буфер отрастает в 2 раза быстрее.
+          ll.playbackCatchupSpeedup = CATCHUP_SLOWDOWN_EMERGENCY;
+        } else if (currentBufMs > currentTargetOffsetMs + deviationMs + CATCHUP_FAST_CUSHION_MS) {
+          // Включаем 1.08x–1.10x только когда буфер уверенно выше цели + deviation + 600 мс.
+          ll.playbackCatchupSpeedup = lag > 6 ? CATCHUP_SPEEDUP_FAST : CATCHUP_SPEEDUP_NORMAL;
+        } else {
+          ll.playbackCatchupSpeedup = CATCHUP_SLOWDOWN;
+        }
       }
       return;
     }
