@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.20
-// @description  VK Video Live Enhancer: подключение чата Twitch (мультичат со шрифтом VK и эмоутами Twitch+7TV + вкладка embed с секундами ЧЧ:ММ:СС), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
+// @version      6.21
+// @description  VK Video Live Enhancer: подключение чата Twitch (единый ввод и ответы в мультичате для Оба/Twitch/VK + вкладка embed без белой вспышки с ЧЧ:ММ:СС), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @match        https://www.twitch.tv/embed/*/chat*
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        none
 // ==/UserScript==
 
@@ -17,6 +17,7 @@
   if (location.hostname === 'www.twitch.tv') {
     if (window.self === window.top) return;
 
+    const PARENT_ORIGIN = 'https://live.vkvideo.ru';
     const EMBED_STYLE_ID = 'vkle-tw-embed-style';
     const embedState = {
       chatTimestamps: true,
@@ -25,12 +26,71 @@
       chatZebra: true,
     };
 
+    function getEmbedChannel() {
+      const m = location.pathname.match(/\/embed\/([^/]+)\/chat/i);
+      return m ? decodeURIComponent(m[1]).toLowerCase() : '';
+    }
+
+    function readCookie(name) {
+      const raw = document.cookie || '';
+      if (!raw) return '';
+      const parts = raw.split('; ');
+      for (const p of parts) {
+        const eq = p.indexOf('=');
+        if (eq === -1) continue;
+        if (p.slice(0, eq) === name) {
+          const val = p.slice(eq + 1);
+          try { return decodeURIComponent(val); } catch (e) { return val; }
+        }
+      }
+      return '';
+    }
+
+    function getTwitchSessionInfo() {
+      let token = readCookie('auth-token') || '';
+      let login = readCookie('login') || '';
+      const twUserRaw = readCookie('twilight-user');
+      if (twUserRaw) {
+        try {
+          const u = JSON.parse(twUserRaw);
+          if (!token && u && typeof u.authToken === 'string') token = u.authToken;
+          if (!login && u && typeof u.login === 'string') login = u.login;
+        } catch (e) {}
+      }
+      const hasInput = !!document.querySelector('[data-a-target="chat-input"]');
+      const hasLoginBtn = !!document.querySelector('.chat-input [data-a-target="login-button"]');
+      const loggedIn = !!(token || (login && !hasLoginBtn) || (hasInput && !hasLoginBtn && !!twUserRaw));
+      return {
+        token,
+        login: login ? login.toLowerCase() : '',
+        loggedIn,
+      };
+    }
+
+    function postToParent(payload) {
+      try {
+        window.parent.postMessage(payload, PARENT_ORIGIN);
+      } catch (e) {}
+    }
+
+    function postAuthStatus() {
+      const info = getTwitchSessionInfo();
+      // Никогда не передаём token наружу — он остаётся строго внутри домена twitch.tv.
+      postToParent({
+        type: 'vkle:embed-auth',
+        channel: getEmbedChannel(),
+        loggedIn: info.loggedIn,
+        login: info.login,
+      });
+    }
+
     function formatTs(d) {
       return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
     }
 
     function applyEmbedSettings() {
       const root = document.documentElement;
+      if (!root) return;
       root.classList.toggle('vkle-tw-ts-on', !!embedState.chatTimestamps);
       root.classList.toggle('vkle-tw-font-on', !!embedState.customFontEnabled);
       root.classList.toggle('vkle-tw-zebra-on', !!embedState.chatZebra);
@@ -39,9 +99,15 @@
 
     function injectEmbedStyles() {
       if (document.getElementById(EMBED_STYLE_ID)) return;
+      const target = document.head || document.documentElement;
+      if (!target) return;
       const st = document.createElement('style');
       st.id = EMBED_STYLE_ID;
       st.textContent = `
+        html, body, #root {
+          background: #18181b !important;
+          color-scheme: dark !important;
+        }
         html.vkle-tw-ts-on .chat-line__timestamp,
         html.vkle-tw-ts-on [data-a-target="chat-timestamp"],
         html.vkle-tw-ts-on .seventv-chat-message-timestamp {
@@ -73,7 +139,7 @@
           background: rgba(255, 255, 255, 0.03);
         }
       `;
-      (document.head || document.documentElement).appendChild(st);
+      target.appendChild(st);
     }
 
     function stampTwitchEmbedMsg(msgEl) {
@@ -81,8 +147,6 @@
       const now = new Date();
       let tsText = formatTs(now);
 
-      // Если у сообщения уже есть родной таймстамп Twitch/7TV (ЧЧ:ММ) из другой минуты,
-      // не заменяем его текущей минутой — дописываем :00 к его ЧЧ:ММ.
       const nativeTs = msgEl.querySelector('.chat-line__timestamp, [data-a-target="chat-timestamp"], .seventv-chat-message-timestamp');
       if (nativeTs) {
         const raw = (nativeTs.textContent || '').trim();
@@ -119,41 +183,406 @@
       }
     }
 
-    window.addEventListener('message', (e) => {
-      if (e.origin !== 'https://live.vkvideo.ru') return;
-      const d = e.data;
-      if (!d || d.type !== 'vkle:embed-settings') return;
-      if (typeof d.chatTimestamps === 'boolean') embedState.chatTimestamps = d.chatTimestamps;
-      if (typeof d.customFontEnabled === 'boolean') embedState.customFontEnabled = d.customFontEnabled;
-      if (typeof d.chatFontSize === 'number') embedState.chatFontSize = d.chatFontSize;
-      if (typeof d.chatZebra === 'boolean') embedState.chatZebra = d.chatZebra;
-      applyEmbedSettings();
-    });
+    // --- Авторизованный мост отправки сообщений в Twitch (IRC WS внутри twitch.tv + фоллбэк через Slate DOM) ---
+    let authWs = null;
+    let authWsReady = false;
+    let authWsChannel = '';
+    let authWsConnecting = null;
+    let authWsIdleTimer = null;
+    let pendingIrcSend = null;
 
-    injectEmbedStyles();
-    applyEmbedSettings();
-    scanEmbedMessages(document);
+    function closeAuthWs() {
+      if (authWsIdleTimer) {
+        clearTimeout(authWsIdleTimer);
+        authWsIdleTimer = null;
+      }
+      if (authWs) {
+        try {
+          authWs.onopen = null;
+          authWs.onmessage = null;
+          authWs.onerror = null;
+          authWs.onclose = null;
+          authWs.close();
+        } catch (e) {}
+        authWs = null;
+      }
+      authWsReady = false;
+      authWsChannel = '';
+      authWsConnecting = null;
+    }
 
-    const obs = new MutationObserver((muts) => {
-      for (const m of muts) {
-        for (const node of m.addedNodes) {
-          if (node.nodeType !== 1) continue;
-          if (node.classList && node.classList.contains('vkle-tw-ts')) continue;
-          if (node.matches && node.matches('.chat-line__message, [data-a-target="chat-line-message"], .seventv-message')) {
-            stampTwitchEmbedMsg(node);
-          } else {
-            const p = node.closest ? node.closest('.chat-line__message, [data-a-target="chat-line-message"], .seventv-message') : null;
-            if (p) stampTwitchEmbedMsg(p);
-            else scanEmbedMessages(node);
+    function bumpAuthWsIdle() {
+      if (authWsIdleTimer) clearTimeout(authWsIdleTimer);
+      authWsIdleTimer = setTimeout(closeAuthWs, 10 * 60 * 1000);
+    }
+
+    function ensureAuthWs(channel, token, login) {
+      if (authWs && authWs.readyState === WebSocket.OPEN && authWsReady && authWsChannel === channel) {
+        bumpAuthWsIdle();
+        return Promise.resolve(authWs);
+      }
+      if (authWsConnecting && authWsChannel === channel) {
+        return authWsConnecting;
+      }
+      closeAuthWs();
+      authWsChannel = channel;
+
+      authWsConnecting = new Promise((resolve, reject) => {
+        let settled = false;
+        let joined = false;
+        let ws;
+        try {
+          ws = new WebSocket('wss://irc-ws.chat.twitch.tv:443');
+        } catch (e) {
+          authWsConnecting = null;
+          reject(new Error('Не удалось открыть WebSocket Twitch'));
+          return;
+        }
+        authWs = ws;
+        const connectTimeout = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            closeAuthWs();
+            reject(new Error('Таймаут авторизации Twitch'));
           }
+        }, 7000);
+
+        ws.onopen = () => {
+          if (authWs !== ws) return;
+          ws.send('CAP REQ :twitch.tv/tags twitch.tv/commands');
+          ws.send(`PASS oauth:${token}`);
+          ws.send(`NICK ${login || 'vkle_user'}`);
+        };
+
+        ws.onmessage = (evt) => {
+          if (authWs !== ws) return;
+          const lines = String(evt.data || '').split('\r\n');
+          for (const line of lines) {
+            if (!line) continue;
+            if (line.startsWith('PING')) {
+              ws.send(line.replace('PING', 'PONG'));
+              continue;
+            }
+            if (line.includes(' NOTICE * :Login authentication failed') || line.includes(' NOTICE * :Improperly formatted auth')) {
+              if (!settled) {
+                settled = true;
+                clearTimeout(connectTimeout);
+                closeAuthWs();
+                reject(new Error('AUTH_FAILED'));
+              }
+              return;
+            }
+            if (!joined && line.includes(' 001 ')) {
+              joined = true;
+              ws.send(`JOIN #${channel}`);
+              // На всякий случай считаем соединение готовым после 001 + короткая пауза на JOIN.
+              setTimeout(() => {
+                if (!settled && authWs === ws && ws.readyState === WebSocket.OPEN) {
+                  settled = true;
+                  clearTimeout(connectTimeout);
+                  authWsReady = true;
+                  authWsConnecting = null;
+                  bumpAuthWsIdle();
+                  resolve(ws);
+                }
+              }, 250);
+              continue;
+            }
+            if (!settled && joined && (line.includes(` USERSTATE #${channel}`) || line.includes(` JOIN #${channel}`))) {
+              settled = true;
+              clearTimeout(connectTimeout);
+              authWsReady = true;
+              authWsConnecting = null;
+              bumpAuthWsIdle();
+              resolve(ws);
+              continue;
+            }
+            if (pendingIrcSend) {
+              if (line.includes(` NOTICE #${channel} :`)) {
+                const textIdx = line.indexOf(` NOTICE #${channel} :`);
+                const noticeText = textIdx !== -1 ? line.slice(textIdx + ` NOTICE #${channel} :`.length) : 'Twitch отклонил сообщение';
+                const p = pendingIrcSend;
+                pendingIrcSend = null;
+                clearTimeout(p.timer);
+                p.resolve({ ok: false, error: noticeText, via: 'irc' });
+              } else if (line.includes(` USERSTATE #${channel}`)) {
+                const p = pendingIrcSend;
+                // Даём 120 мс на случай если следом идёт NOTICE, иначе считаем доставленным.
+                clearTimeout(p.timer);
+                p.timer = setTimeout(() => {
+                  if (pendingIrcSend === p) {
+                    pendingIrcSend = null;
+                    p.resolve({ ok: true, via: 'irc' });
+                  }
+                }, 120);
+              }
+            }
+          }
+        };
+
+        ws.onerror = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(connectTimeout);
+            closeAuthWs();
+            reject(new Error('Ошибка соединения Twitch'));
+          }
+        };
+
+        ws.onclose = () => {
+          if (authWs === ws) {
+            authWs = null;
+            authWsReady = false;
+            authWsConnecting = null;
+          }
+          if (!settled) {
+            settled = true;
+            clearTimeout(connectTimeout);
+            reject(new Error('Соединение Twitch закрыто'));
+          }
+          if (pendingIrcSend) {
+            const p = pendingIrcSend;
+            pendingIrcSend = null;
+            clearTimeout(p.timer);
+            p.resolve({ ok: false, error: 'Соединение Twitch разорвано', via: 'irc' });
+          }
+        };
+      });
+
+      return authWsConnecting;
+    }
+
+    async function sendViaAuthIrc(channel, text, replyMsgId) {
+      const info = getTwitchSessionInfo();
+      if (!info.token) return { ok: false, error: 'NO_TOKEN', via: 'irc' };
+
+      const cleanText = String(text || '').replace(/[\r\n\0]+/g, ' ').trim();
+      if (!cleanText) return { ok: false, error: 'Пустое сообщение', via: 'irc' };
+
+      const ws = await ensureAuthWs(channel, info.token, info.login);
+      bumpAuthWsIdle();
+
+      const safeReplyId = replyMsgId && /^[a-zA-Z0-9_-]{1,64}$/.test(String(replyMsgId)) ? String(replyMsgId) : '';
+      const cmd = safeReplyId
+        ? `@reply-parent-msg-id=${safeReplyId} PRIVMSG #${channel} :${cleanText}`
+        : `PRIVMSG #${channel} :${cleanText}`;
+
+      return new Promise((resolve) => {
+        if (pendingIrcSend) {
+          clearTimeout(pendingIrcSend.timer);
+          pendingIrcSend.resolve({ ok: true, via: 'irc' });
+        }
+        const entry = {
+          resolve,
+          timer: setTimeout(() => {
+            if (pendingIrcSend === entry) {
+              pendingIrcSend = null;
+              resolve({ ok: true, via: 'irc' });
+            }
+          }, 550),
+        };
+        pendingIrcSend = entry;
+        try {
+          ws.send(cmd);
+        } catch (e) {
+          clearTimeout(entry.timer);
+          pendingIrcSend = null;
+          closeAuthWs();
+          resolve({ ok: false, error: 'Сбой отправки в Twitch', via: 'irc' });
+        }
+      });
+    }
+
+    function findReactSendHandler(el) {
+      if (!el) return null;
+      try {
+        const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+        if (!key) return null;
+        let fiber = el[key];
+        for (let i = 0; i < 20 && fiber; i++) {
+          const props = fiber.memoizedProps;
+          if (props && typeof props.onSendMessage === 'function') {
+            return props.onSendMessage;
+          }
+          fiber = fiber.return;
+        }
+      } catch (e) {}
+      return null;
+    }
+
+    async function sendViaSlateDom(text, replyAuthor) {
+      const input = document.querySelector('[data-a-target="chat-input"]');
+      const sendBtn = document.querySelector('[data-a-target="chat-send-button"]');
+      if (!input || !sendBtn) {
+        return { ok: false, error: 'Войдите в Twitch во вкладке Twitch', via: 'dom' };
+      }
+      if (document.querySelector('.chat-input [data-a-target="login-button"]')) {
+        return { ok: false, error: 'Войдите в Twitch во вкладке Twitch', via: 'dom' };
+      }
+
+      const clean = String(text || '').replace(/[\r\n\0]+/g, ' ').trim();
+      const finalText = replyAuthor && !clean.toLowerCase().startsWith(`@${replyAuthor.toLowerCase()}`)
+        ? `@${replyAuthor} ${clean}`
+        : clean;
+
+      const onSend = findReactSendHandler(input) || findReactSendHandler(sendBtn);
+      if (onSend) {
+        try {
+          onSend(finalText);
+          return { ok: true, via: 'react' };
+        } catch (e) {}
+      }
+
+      try {
+        input.focus();
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(input);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        document.execCommand('insertText', false, finalText);
+        if (!(input.textContent || '').includes(finalText)) {
+          try {
+            input.dispatchEvent(new InputEvent('beforeinput', {
+              bubbles: true,
+              cancelable: true,
+              inputType: 'insertText',
+              data: finalText,
+            }));
+          } catch (e) {}
+        }
+        await new Promise((r) => setTimeout(r, 60));
+        sendBtn.click();
+        return { ok: true, via: 'dom' };
+      } catch (e) {
+        return { ok: false, error: 'Не удалось отправить через форму Twitch', via: 'dom' };
+      }
+    }
+
+    async function handleSendTwitchRequest(d) {
+      const channel = (d.channel || getEmbedChannel() || '').toLowerCase();
+      const text = String(d.text || '').trim();
+      const replyMsgId = d.replyMsgId || '';
+      const replyAuthor = d.replyAuthor || '';
+      const reqId = d.reqId;
+
+      if (!channel || !text) {
+        postToParent({ type: 'vkle:send-twitch-result', reqId, ok: false, error: 'Пустое сообщение' });
+        return;
+      }
+
+      try {
+        const res = await sendViaAuthIrc(channel, text, replyMsgId);
+        if (res.ok) {
+          postToParent({ type: 'vkle:send-twitch-result', reqId, ok: true, via: res.via });
+          return;
+        }
+        if (res.error !== 'NO_TOKEN' && res.error !== 'AUTH_FAILED') {
+          postToParent({ type: 'vkle:send-twitch-result', reqId, ok: false, error: res.error, via: res.via });
+          return;
+        }
+      } catch (e) {
+        if (e && e.message !== 'AUTH_FAILED') {
+          // Если IRC недоступен — пробуем фоллбэк через форму Twitch.
         }
       }
-    });
-    obs.observe(document.documentElement, { childList: true, subtree: true });
 
-    try {
-      window.parent.postMessage({ type: 'vkle:embed-ready' }, 'https://live.vkvideo.ru');
-    } catch (e) {}
+      const domRes = await sendViaSlateDom(text, replyAuthor);
+      postToParent({ type: 'vkle:send-twitch-result', reqId, ok: domRes.ok, error: domRes.error, via: domRes.via });
+    }
+
+    let embedPaintedSent = false;
+    function checkAndNotifyPainted() {
+      if (embedPaintedSent) return;
+      const root = document.documentElement;
+      const isDark = root && root.classList.contains('tw-root--theme-dark');
+      const hasChat = !!document.querySelector('.chat-room__content, [data-a-target="chat-scroller"], [data-a-target="chat-input"]');
+      if (isDark && hasChat) {
+        embedPaintedSent = true;
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            postToParent({ type: 'vkle:embed-painted', channel: getEmbedChannel() });
+            postAuthStatus();
+          });
+        });
+      }
+    }
+
+    window.addEventListener('message', (e) => {
+      if (e.origin !== PARENT_ORIGIN) return;
+      const d = e.data;
+      if (!d || typeof d !== 'object') return;
+      if (d.type === 'vkle:embed-settings') {
+        if (typeof d.chatTimestamps === 'boolean') embedState.chatTimestamps = d.chatTimestamps;
+        if (typeof d.customFontEnabled === 'boolean') embedState.customFontEnabled = d.customFontEnabled;
+        if (typeof d.chatFontSize === 'number') embedState.chatFontSize = d.chatFontSize;
+        if (typeof d.chatZebra === 'boolean') embedState.chatZebra = d.chatZebra;
+        applyEmbedSettings();
+      } else if (d.type === 'vkle:ping-auth') {
+        postAuthStatus();
+        if (embedPaintedSent) {
+          postToParent({ type: 'vkle:embed-painted', channel: getEmbedChannel() });
+        } else {
+          checkAndNotifyPainted();
+        }
+      } else if (d.type === 'vkle:send-twitch') {
+        handleSendTwitchRequest(d);
+      }
+    });
+
+    function initEmbedDom() {
+      injectEmbedStyles();
+      applyEmbedSettings();
+      scanEmbedMessages(document);
+      checkAndNotifyPainted();
+      postToParent({ type: 'vkle:embed-ready', channel: getEmbedChannel() });
+      postAuthStatus();
+
+      const obs = new MutationObserver((muts) => {
+        if (!embedPaintedSent) checkAndNotifyPainted();
+        for (const m of muts) {
+          if (m.type === 'attributes') continue;
+          for (const node of m.addedNodes) {
+            if (node.nodeType !== 1) continue;
+            if (node.classList && node.classList.contains('vkle-tw-ts')) continue;
+            if (node.matches && node.matches('.chat-line__message, [data-a-target="chat-line-message"], .seventv-message')) {
+              stampTwitchEmbedMsg(node);
+            } else {
+              const p = node.closest ? node.closest('.chat-line__message, [data-a-target="chat-line-message"], .seventv-message') : null;
+              if (p) stampTwitchEmbedMsg(p);
+              else scanEmbedMessages(node);
+            }
+          }
+        }
+      });
+      if (document.documentElement) {
+        obs.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['class'],
+        });
+      }
+
+      // Страховка на случай, если Twitch изменит класс темы: через 2.5 с после DOMContentLoaded всё равно показываем.
+      setTimeout(() => {
+        if (!embedPaintedSent) {
+          embedPaintedSent = true;
+          postToParent({ type: 'vkle:embed-painted', channel: getEmbedChannel() });
+        }
+        postAuthStatus();
+      }, 2500);
+    }
+
+    // Внедряем тёмный фон немедленно на document-start, чтобы браузер не нарисовал ни одного белого кадра.
+    injectEmbedStyles();
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', initEmbedDom, { once: true });
+    } else {
+      initEmbedDom();
+    }
     return;
   }
 
@@ -1007,7 +1436,7 @@
         border-bottom-color: #9146ff;
       }
       #${TWITCH_OVERLAY_ID}[data-active-view="merged"] .vkle-chat-bar {
-        border-bottom-color: #00b894;
+        border-bottom-color: #1b7a40;
       }
       #${TWITCH_OVERLAY_ID}[data-active-view="vk"] .vkle-chat-bar {
         border-bottom-color: #2d81e0;
@@ -1035,11 +1464,11 @@
         color: #fff;
         font-weight: 600;
       }
+      #${TWITCH_OVERLAY_ID} .vkle-chat-tab[data-view="merged"].active {
+        background: #156534;
+      }
       #${TWITCH_OVERLAY_ID} .vkle-chat-tab[data-view="embed"].active {
         background: #9146ff;
-      }
-      #${TWITCH_OVERLAY_ID} .vkle-chat-tab[data-view="merged"].active {
-        background: #00a383;
       }
       #${TWITCH_OVERLAY_ID} .vkle-chat-tab[data-view="vk"].active {
         background: #2d81e0;
@@ -1069,13 +1498,23 @@
       #${TWITCH_OVERLAY_ID} .vkle-tw-dot.err { background: #ff4d4f; }
       #${TWITCH_OVERLAY_ID} .vkle-multichat-wrap {
         position: absolute;
+        top: 30px;
         left: 0;
         right: 0;
+        bottom: 0;
+        z-index: 2;
         background: #18181b;
         pointer-events: auto;
         display: flex;
         flex-direction: column;
         overflow: hidden;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-list-wrap {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
       }
       #${TWITCH_OVERLAY_ID} .vkle-mc-list {
         flex: 1;
@@ -1093,7 +1532,8 @@
         line-height: 1.43 !important;
       }
       #${TWITCH_OVERLAY_ID} .vkle-mc-row {
-        padding: 5px 14px;
+        position: relative;
+        padding: 5px 32px 5px 14px;
         transition: background 0.1s ease;
       }
       #${TWITCH_OVERLAY_ID} .vkle-mc-row:hover {
@@ -1112,6 +1552,47 @@
       }
       #${TWITCH_OVERLAY_ID} .vkle-mc-row.vkle-mc-action .vkle-mc-body {
         font-style: italic;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-reply-ref {
+        font-size: 0.82em;
+        line-height: 1.3;
+        color: #9e9ea8;
+        margin-bottom: 2px;
+        padding-left: 6px;
+        border-left: 2px solid rgba(255, 255, 255, 0.22);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-reply-btn {
+        position: absolute;
+        top: 50%;
+        right: 6px;
+        transform: translateY(-50%);
+        width: 24px;
+        height: 24px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 5px;
+        background: rgba(31, 31, 35, 0.94);
+        color: #c8c8d0;
+        cursor: pointer;
+        opacity: 0;
+        pointer-events: none;
+        padding: 0;
+        transition: opacity 0.1s ease, background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-row:hover .vkle-mc-reply-btn,
+      #${TWITCH_OVERLAY_ID} .vkle-mc-reply-btn:focus-visible {
+        opacity: 1;
+        pointer-events: auto;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-reply-btn:hover {
+        background: rgba(255, 255, 255, 0.14);
+        border-color: rgba(255, 255, 255, 0.28);
+        color: #fff;
       }
       #${TWITCH_OVERLAY_ID} .vkle-plat-ico {
         display: inline-flex;
@@ -1170,27 +1651,280 @@
         cursor: pointer;
         box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
         display: none;
+        z-index: 2;
       }
       #${TWITCH_OVERLAY_ID} .vkle-mc-pause-btn.show {
         display: inline-block;
       }
+
+      /* Единое поле ввода мультичата */
+      #${TWITCH_OVERLAY_ID} .vkle-mc-composer {
+        flex: none;
+        padding: 8px 10px 9px 10px;
+        background: #18181b;
+        border-top: 1px solid rgba(255, 255, 255, 0.09);
+        font-family: Inter, Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-reply-bar {
+        display: none;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 4px 8px;
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.06);
+        border-left: 3px solid #9146ff;
+        font-size: 11px;
+        line-height: 1.3;
+        color: #d8d8e0;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-reply-bar.show {
+        display: flex;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-reply-bar[data-platform="vk"] {
+        border-left-color: #2d81e0;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-reply-bar[data-platform="twitch"] {
+        border-left-color: #9146ff;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-reply-text {
+        min-width: 0;
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-reply-close {
+        border: none;
+        background: transparent;
+        color: #adadb8;
+        font-size: 14px;
+        line-height: 1;
+        padding: 2px 4px;
+        border-radius: 4px;
+        cursor: pointer;
+        flex: none;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-reply-close:hover {
+        color: #fff;
+        background: rgba(255, 255, 255, 0.1);
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-notice {
+        display: none;
+        font-size: 11px;
+        line-height: 1.3;
+        padding: 4px 8px;
+        border-radius: 5px;
+        background: rgba(255, 77, 79, 0.16);
+        border: 1px solid rgba(255, 77, 79, 0.35);
+        color: #ffb3b4;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-notice.show {
+        display: block;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-notice.info {
+        background: rgba(255, 176, 32, 0.14);
+        border-color: rgba(255, 176, 32, 0.35);
+        color: #ffd685;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-input-row {
+        display: flex;
+        align-items: flex-end;
+        gap: 6px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-input {
+        flex: 1;
+        min-width: 0;
+        min-height: 34px;
+        max-height: 76px;
+        padding: 7px 10px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: #232328;
+        color: #efeff1;
+        font: 13px/1.35 Inter, Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif;
+        resize: none;
+        outline: none;
+        box-sizing: border-box;
+        overflow-y: auto;
+        transition: border-color 0.14s ease;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-input::placeholder {
+        color: #848494;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="both"] .vkle-mc-input:focus {
+        border-color: #1e8246;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="twitch"] .vkle-mc-input:focus {
+        border-color: #9146ff;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="vk"] .vkle-mc-input:focus {
+        border-color: #2d81e0;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-send-btn {
+        height: 34px;
+        min-width: 34px;
+        padding: 0 10px;
+        border: none;
+        border-radius: 6px;
+        color: #fff;
+        font: 600 12px/1 Inter, Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif;
+        cursor: pointer;
+        flex: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        transition: background 0.14s ease, opacity 0.14s ease;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="both"] .vkle-mc-send-btn {
+        background: #156534;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="both"] .vkle-mc-send-btn:hover:not(:disabled) {
+        background: #1b7a40;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="twitch"] .vkle-mc-send-btn {
+        background: #9146ff;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="twitch"] .vkle-mc-send-btn:hover:not(:disabled) {
+        background: #772ce8;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="vk"] .vkle-mc-send-btn {
+        background: #2d81e0;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="vk"] .vkle-mc-send-btn:hover:not(:disabled) {
+        background: #216ec7;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-send-btn:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-targets {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        padding: 2px;
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.06);
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-target-btn {
+        border: none;
+        background: transparent;
+        color: #adadb8;
+        font: 11px/1 Inter, Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif;
+        padding: 4px 8px;
+        border-radius: 4px;
+        cursor: pointer;
+        transition: background 0.12s ease, color 0.12s ease;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-target-btn:hover {
+        color: #efeff1;
+        background: rgba(255, 255, 255, 0.08);
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-target-btn.active {
+        color: #fff;
+        font-weight: 600;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-target-btn[data-target="both"].active {
+        background: #156534;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-target-btn[data-target="twitch"].active {
+        background: #9146ff;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-target-btn[data-target="vk"].active {
+        background: #2d81e0;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-auth {
+        font-size: 11px;
+        color: #8c8c9c;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 130px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-auth-link {
+        border: none;
+        background: transparent;
+        color: #a970ff;
+        font: 11px/1 Inter, Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif;
+        cursor: pointer;
+        padding: 2px 4px;
+        border-radius: 4px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-auth-link:hover {
+        color: #c59eff;
+        text-decoration: underline;
+      }
+
+      /* Вкладка Twitch embed — тёмный фон + плавное появление только после отрисовки тёмной темы */
       #${TWITCH_OVERLAY_ID} .vkle-embed-wrap {
         position: absolute;
         top: 30px;
         left: 0;
         right: 0;
         bottom: 0;
+        z-index: 2;
         background: #18181b;
         pointer-events: auto;
+        overflow: hidden;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-embed-wrap.vkle-embed-hidden {
+        visibility: hidden;
+        opacity: 0;
+        pointer-events: none;
+        z-index: 0;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-embed-loader {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        background: #18181b;
+        color: #adadb8;
+        font: 12px/1.3 Inter, Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif;
+        z-index: 1;
+        transition: opacity 0.18s ease;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-embed-loader.hidden {
+        opacity: 0;
+        pointer-events: none;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-embed-spinner {
+        width: 22px;
+        height: 22px;
+        border: 2px solid rgba(145, 70, 255, 0.28);
+        border-top-color: #9146ff;
+        border-radius: 50%;
+        animation: vklm-spin 0.8s linear infinite;
       }
       #${TWITCH_OVERLAY_ID} .vkle-embed-iframe {
+        position: relative;
+        z-index: 2;
         width: 100%;
         height: 100%;
         border: 0;
         display: block;
+        background: #18181b;
+        color-scheme: dark;
+        opacity: 0;
+        transition: opacity 0.18s ease;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-embed-iframe.vkle-embed-loaded {
+        opacity: 1;
       }
     `;
-    document.head.appendChild(style);
+    (document.head || document.documentElement).appendChild(style);
   }
 
   // Резервный способ достать video/кнопки, если внутренний API плеера недоступен -
@@ -1379,6 +2113,8 @@
   ];
   const TWITCH_ICON_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="#9146ff" d="M3.1 1L1 3.8v9.8h3.4V15h1.9l1.8-1.4h2.8L15 9.8V1H3.1zm10.4 8.1l-2.1 2.1H8.2l-1.9 1.5v-1.5H3.9V2.4h9.6v6.7z"/><path fill="#9146ff" d="M10.7 4.4h1.3v3.8h-1.3zm-3.4 0h1.3v3.8H7.3z"/></svg>';
   const VK_ICON_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#0077ff"/><path fill="#fff" d="M8.6 11.4c-3.3 0-5.2-2.2-5.3-5.9h1.7c.1 2.7 1.3 3.9 2.2 4.1V5.5h1.6v2.3c.9-.1 1.9-1.1 2.2-2.3h1.6c-.2 1.5-1.2 2.6-1.9 3 .7.3 1.8 1.3 2.2 2.9h-1.8c-.4-1.2-1.3-2.1-2.3-2.2v2.2h-.2z"/></svg>';
+  const REPLY_ICON_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M6.8 3.2L2.2 7.5l4.6 4.3V9.1c3.1 0 5.3 1 6.8 3.2-.5-3.4-2.5-6.2-6.8-6.7V3.2z"/></svg>';
+  const SEND_ICON_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M1.8 2.2l12.6 5.8-12.6 5.8 1.8-4.7 6.8-1.1-6.8-1.1-1.8-4.7z"/></svg>';
 
   let twitchWs = null;
   let twitchWsChannel = '';
@@ -1388,10 +2124,20 @@
   let twitchReconnectDelay = 2000;
   let twitchConnectedAt = 0;
   let twitchAnnouncedChannel = '';
-  let twitchViewOverride = null; // null | 'vk' (в режиме embed можно временно переключиться на вкладку VK без выгрузки iframe)
+  let twitchViewOverride = null; // null | 'vk' (в режиме embed/merged можно временно переключиться на вкладку VK без выгрузки iframe)
   let twitchActiveChannelKey = null;
   let multichatAutoScroll = true;
   const seenVkMcIds = new Set();
+
+  // Состояние единого ввода и ответов в мультичате.
+  let mcSendTarget = 'both'; // 'both' | 'twitch' | 'vk'
+  let mcTargetBeforeReply = null;
+  let mcReplyState = null; // null | { platform: 'twitch' | 'vk', msgId, author, login, preview }
+  let mcSending = false;
+  let mcNoticeTimer = null;
+  let twitchEmbedAuth = { channel: '', loggedIn: null, login: '' }; // loggedIn: null (unknown) | true | false
+  let twitchSendSeq = 0;
+  const pendingTwitchSendReqs = new Map(); // reqId -> { resolve, timer }
 
   // Кэш 7TV-эмоутов (глобальные + по Twitch room-id).
   let sevenTvGlobalMap = null;
@@ -1633,11 +2379,35 @@
     trimAndScrollMultichat(listEl);
   }
 
+  function createMultichatReplyButton() {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'vkle-mc-reply-btn';
+    btn.title = 'Ответить';
+    btn.setAttribute('aria-label', 'Ответить');
+    btn.innerHTML = REPLY_ICON_SVG;
+    return btn;
+  }
+
   function appendTwitchMessageToMultichat(parsed) {
     const listEl = getMultichatListEl();
     if (!listEl) return;
     const row = document.createElement('div');
     row.className = `vkle-mc-row${parsed.isAction ? ' vkle-mc-action' : ''}`;
+    row.dataset.platform = 'twitch';
+    row.dataset.msgId = parsed.tags.id || '';
+    row.dataset.author = parsed.displayName || parsed.login || '';
+    row.dataset.login = parsed.login || '';
+    row.dataset.preview = String(parsed.text || '').slice(0, 120);
+
+    const parentNick = parsed.tags['reply-parent-display-name'] || parsed.tags['reply-parent-user-login'] || '';
+    const parentBody = parsed.tags['reply-parent-msg-body'] || '';
+    if (parentNick) {
+      const ref = document.createElement('div');
+      ref.className = 'vkle-mc-reply-ref';
+      ref.textContent = parentBody ? `↩ @${parentNick}: ${parentBody}` : `↩ @${parentNick}`;
+      row.appendChild(ref);
+    }
 
     const ts = document.createElement('span');
     ts.className = 'vklm-chat-ts';
@@ -1664,6 +2434,8 @@
     body.appendChild(buildTwitchMessageBody(parsed.text, parsed.emotes, parsed.roomId));
     row.appendChild(body);
 
+    row.appendChild(createMultichatReplyButton());
+
     listEl.appendChild(row);
     trimAndScrollMultichat(listEl);
   }
@@ -1689,6 +2461,20 @@
 
     const row = document.createElement('div');
     row.className = 'vkle-mc-row';
+    row.dataset.platform = 'vk';
+    row.dataset.msgId = msgId || '';
+
+    // Если в VK-сообщении есть цитата ответа, аккуратно переносим её в том же стиле, что и у Twitch.
+    const vkReplyEl = msgEl.querySelector('[class*="Reply_"], [class*="replyMessage"], [data-role="replyMessage"]');
+    if (vkReplyEl && !mainContent.contains(vkReplyEl)) {
+      const refText = (vkReplyEl.textContent || '').replace(/\s+/g, ' ').trim();
+      if (refText) {
+        const ref = document.createElement('div');
+        ref.className = 'vkle-mc-reply-ref';
+        ref.textContent = `↩ ${refText.slice(0, 120)}`;
+        row.appendChild(ref);
+      }
+    }
 
     const ts = document.createElement('span');
     ts.className = 'vklm-chat-ts';
@@ -1701,6 +2487,7 @@
     ico.innerHTML = VK_ICON_SVG;
     row.appendChild(ico);
 
+    let authorPlain = '';
     const authorEl = mainContent.querySelector('[data-role="messageAuthor"]');
     if (authorEl) {
       const aWrap = document.createElement('span');
@@ -1713,17 +2500,25 @@
         const nameSpan = document.createElement('span');
         nameSpan.style.color = nameEl.style.color || '#b8aaff';
         nameSpan.textContent = nameEl.textContent;
+        authorPlain = (nameEl.textContent || '').replace(/:\s*$/, '').trim();
         aWrap.appendChild(nameSpan);
       }
       row.appendChild(aWrap);
     }
 
+    let previewPlain = '';
     const markupEl = mainContent.querySelector('[data-role="markup"]');
     if (markupEl) {
       const clone = markupEl.cloneNode(true);
       clone.classList.add('vkle-mc-body');
+      previewPlain = (markupEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
       row.appendChild(clone);
     }
+
+    row.dataset.author = authorPlain;
+    row.dataset.login = authorPlain;
+    row.dataset.preview = previewPlain;
+    row.appendChild(createMultichatReplyButton());
 
     listEl.appendChild(row);
     trimAndScrollMultichat(listEl);
@@ -1885,6 +2680,14 @@
     }
     twitchAnnouncedChannel = '';
     seenVkMcIds.clear();
+    mcReplyState = null;
+    mcTargetBeforeReply = null;
+    twitchEmbedAuth = { channel: '', loggedIn: null, login: '' };
+    for (const [, entry] of pendingTwitchSendReqs) {
+      clearTimeout(entry.timer);
+      entry.resolve({ ok: false, error: 'Чат переключён' });
+    }
+    pendingTwitchSendReqs.clear();
   }
 
   function pushSettingsToTwitchEmbed() {
@@ -1901,26 +2704,408 @@
     } catch (e) {}
   }
 
+  function pingTwitchEmbedAuth() {
+    const iframe = document.querySelector(`#${TWITCH_OVERLAY_ID} .vkle-embed-iframe`);
+    if (!iframe || !iframe.contentWindow) return;
+    try {
+      iframe.contentWindow.postMessage({ type: 'vkle:ping-auth' }, 'https://www.twitch.tv');
+    } catch (e) {}
+  }
+
+  function revealTwitchEmbedIframe(overlay) {
+    const root = overlay || document.getElementById(TWITCH_OVERLAY_ID);
+    if (!root) return;
+    const iframe = root.querySelector('.vkle-embed-iframe');
+    const loader = root.querySelector('.vkle-embed-loader');
+    if (iframe) iframe.classList.add('vkle-embed-loaded');
+    if (loader) loader.classList.add('hidden');
+  }
+
+  function showMultichatNotice(text, isInfo) {
+    const el = document.querySelector(`#${TWITCH_OVERLAY_ID} .vkle-mc-notice`);
+    if (!el) return;
+    if (mcNoticeTimer) clearTimeout(mcNoticeTimer);
+    if (!text) {
+      el.classList.remove('show', 'info');
+      el.textContent = '';
+      return;
+    }
+    el.textContent = text;
+    el.classList.toggle('info', !!isInfo);
+    el.classList.add('show');
+    mcNoticeTimer = setTimeout(() => {
+      mcNoticeTimer = null;
+      el.classList.remove('show', 'info');
+    }, 4500);
+  }
+
+  function updateMultichatComposerUi() {
+    const overlay = document.getElementById(TWITCH_OVERLAY_ID);
+    if (!overlay) return;
+    const composer = overlay.querySelector('.vkle-mc-composer');
+    if (!composer) return;
+
+    composer.dataset.target = mcSendTarget;
+    for (const btn of composer.querySelectorAll('.vkle-mc-target-btn')) {
+      btn.classList.toggle('active', btn.dataset.target === mcSendTarget);
+    }
+
+    const input = composer.querySelector('.vkle-mc-input');
+    const cfg = getChannelTwitch();
+    if (input) {
+      if (mcSendTarget === 'both') {
+        input.placeholder = `Написать в оба чата (#${cfg.channel} + VK)...`;
+      } else if (mcSendTarget === 'twitch') {
+        input.placeholder = twitchEmbedAuth.loggedIn === false
+          ? 'Войдите в Twitch во вкладке Twitch'
+          : `Написать в Twitch #${cfg.channel}...`;
+      } else {
+        input.placeholder = 'Написать в VK...';
+      }
+    }
+
+    const replyBar = composer.querySelector('.vkle-mc-reply-bar');
+    if (replyBar) {
+      if (mcReplyState) {
+        replyBar.dataset.platform = mcReplyState.platform;
+        replyBar.classList.add('show');
+        const txt = replyBar.querySelector('.vkle-mc-reply-text');
+        if (txt) {
+          const badge = mcReplyState.platform === 'twitch' ? 'Twitch' : 'VK';
+          const prev = mcReplyState.preview ? `: ${mcReplyState.preview}` : '';
+          txt.textContent = `↩ ${badge} @${mcReplyState.author}${prev}`;
+        }
+      } else {
+        replyBar.classList.remove('show');
+      }
+    }
+
+    const authEl = composer.querySelector('.vkle-mc-auth');
+    if (authEl) {
+      const authSig = `${twitchEmbedAuth.loggedIn}:${twitchEmbedAuth.login}`;
+      if (authEl.dataset.sig !== authSig) {
+        authEl.dataset.sig = authSig;
+        if (twitchEmbedAuth.loggedIn === true) {
+          authEl.innerHTML = '';
+          authEl.textContent = twitchEmbedAuth.login ? `Twitch: @${twitchEmbedAuth.login}` : 'Twitch: вход ок';
+          authEl.title = 'Отправка в Twitch использует твою активную сессию браузера';
+        } else if (twitchEmbedAuth.loggedIn === false) {
+          authEl.innerHTML = '<button type="button" class="vkle-mc-auth-link" data-action="gotoTwitchLogin">Войти в Twitch</button>';
+          authEl.title = 'Открыть вкладку Twitch для входа в аккаунт';
+        } else {
+          authEl.innerHTML = '';
+          authEl.textContent = 'Twitch: проверка...';
+        }
+      }
+    }
+
+    const sendBtn = composer.querySelector('.vkle-mc-send-btn');
+    if (sendBtn) sendBtn.disabled = mcSending;
+  }
+
+  function clearMultichatReply(restoreTarget) {
+    mcReplyState = null;
+    if (restoreTarget && mcTargetBeforeReply) {
+      mcSendTarget = mcTargetBeforeReply;
+    }
+    mcTargetBeforeReply = null;
+    updateMultichatComposerUi();
+  }
+
+  function startMultichatReply(row) {
+    const platform = row.dataset.platform;
+    const author = row.dataset.author || '';
+    if (!platform || !author) return;
+    mcReplyState = {
+      platform,
+      msgId: row.dataset.msgId || '',
+      author,
+      login: row.dataset.login || author,
+      preview: row.dataset.preview || '',
+    };
+    if (!mcTargetBeforeReply && mcSendTarget !== platform) {
+      mcTargetBeforeReply = mcSendTarget;
+    }
+    mcSendTarget = platform;
+    updateMultichatComposerUi();
+    const input = document.querySelector(`#${TWITCH_OVERLAY_ID} .vkle-mc-input`);
+    if (input) input.focus();
+  }
+
+  function sendToTwitchBridge(channel, text, reply) {
+    return new Promise((resolve) => {
+      const iframe = document.querySelector(`#${TWITCH_OVERLAY_ID} .vkle-embed-iframe`);
+      if (!iframe || !iframe.contentWindow) {
+        resolve({ ok: false, error: 'Мост Twitch ещё загружается' });
+        return;
+      }
+      if (twitchEmbedAuth.loggedIn === false) {
+        resolve({ ok: false, error: 'Войдите в Twitch во вкладке Twitch' });
+        return;
+      }
+
+      const reqId = `tw_${++twitchSendSeq}_${Date.now()}`;
+      const timer = setTimeout(() => {
+        if (pendingTwitchSendReqs.has(reqId)) {
+          pendingTwitchSendReqs.delete(reqId);
+          resolve({ ok: false, error: 'Twitch не ответил (проверьте вход во вкладке Twitch)' });
+        }
+      }, 9000);
+      pendingTwitchSendReqs.set(reqId, { resolve, timer });
+
+      const isTwitchReply = reply && reply.platform === 'twitch';
+      const payloadText = reply && reply.platform === 'vk' && reply.author && !text.toLowerCase().startsWith(`@${reply.author.toLowerCase()}`)
+        ? `@${reply.author} ${text}`
+        : text;
+
+      try {
+        iframe.contentWindow.postMessage({
+          type: 'vkle:send-twitch',
+          reqId,
+          channel,
+          text: payloadText,
+          replyMsgId: isTwitchReply ? (reply.msgId || '') : '',
+          replyAuthor: isTwitchReply ? (reply.login || reply.author || '') : '',
+        }, 'https://www.twitch.tv');
+      } catch (e) {
+        clearTimeout(timer);
+        pendingTwitchSendReqs.delete(reqId);
+        resolve({ ok: false, error: 'Ошибка связи с iframe Twitch' });
+      }
+    });
+  }
+
+  function cancelNativeVkReply(chatContainer) {
+    const pub = chatContainer?.querySelector('[class*="ChatPublisher_root_"]');
+    if (!pub) return;
+    const closeBtn = pub.querySelector(
+      '[class*="Reply"] button, [class*="reply"] button, [data-test-id*="reply" i] button'
+    );
+    if (closeBtn) {
+      try { closeBtn.click(); } catch (e) {}
+    }
+  }
+
+  async function tryActivateNativeVkReply(chatContainer, msgId) {
+    if (!chatContainer || !msgId) return false;
+    let origMsg = null;
+    try {
+      origMsg = chatContainer.querySelector(`[data-test-id="ChatMessage:root"][data-message-id="${CSS.escape(msgId)}"]`);
+    } catch (e) {
+      origMsg = null;
+    }
+    if (!origMsg) return false;
+
+    try {
+      const rect = origMsg.getBoundingClientRect();
+      const evOpts = { bubbles: true, cancelable: true, clientX: rect.left + 12, clientY: rect.top + 8 };
+      origMsg.dispatchEvent(new PointerEvent('pointerenter', evOpts));
+      origMsg.dispatchEvent(new MouseEvent('mouseenter', evOpts));
+      origMsg.dispatchEvent(new MouseEvent('mouseover', evOpts));
+      origMsg.dispatchEvent(new MouseEvent('mousemove', evOpts));
+      const propsKey = Object.keys(origMsg).find((k) => k.startsWith('__reactProps$'));
+      if (propsKey && origMsg[propsKey]) {
+        if (typeof origMsg[propsKey].onMouseEnter === 'function') origMsg[propsKey].onMouseEnter({ currentTarget: origMsg, target: origMsg });
+        if (typeof origMsg[propsKey].onMouseOver === 'function') origMsg[propsKey].onMouseOver({ currentTarget: origMsg, target: origMsg });
+      }
+    } catch (e) {}
+
+    await new Promise((r) => setTimeout(r, 50));
+    const replyBtn = chatContainer.querySelector('[class*="ChatBoxBase_hoverElements"] [data-role="replyButton"], [data-role="replyButton"]');
+    if (!replyBtn) return false;
+    try { replyBtn.click(); } catch (e) { return false; }
+
+    await new Promise((r) => setTimeout(r, 50));
+    const pub = chatContainer.querySelector('[class*="ChatPublisher_root_"]');
+    if (!pub) return false;
+    const hasReplyQuote = !!pub.querySelector('[class*="Reply"], [class*="reply"], [data-test-id*="reply" i]');
+    const input = pub.querySelector('[data-test-id="Publisher:input"]');
+    const inputHasMention = !!(input && (input.textContent || '').trim().length > 0);
+    return hasReplyQuote || inputHasMention;
+  }
+
+  async function sendToVkChat(text, reply) {
+    const chatContainer = document.querySelector('[data-test-id="chatContainer"]');
+    if (!chatContainer) return { ok: false, error: 'Контейнер чата VK не найден' };
+    const input = chatContainer.querySelector('[data-test-id="Publisher:input"]');
+    const submitBtn = chatContainer.querySelector('[data-test-id="publisherSubmitButton"]');
+    if (!input) return { ok: false, error: 'VK: войдите в аккаунт для отправки' };
+    if (input.getAttribute('aria-disabled') === 'true') {
+      return { ok: false, error: 'VK: отправка сообщений недоступна' };
+    }
+
+    let finalText = text;
+    let nativeReplyActivated = false;
+
+    if (reply && reply.platform === 'vk') {
+      cancelNativeVkReply(chatContainer);
+      nativeReplyActivated = await tryActivateNativeVkReply(chatContainer, reply.msgId);
+      if (!nativeReplyActivated && reply.author && !finalText.toLowerCase().startsWith(`@${reply.author.toLowerCase()}`)) {
+        finalText = `@${reply.author}, ${finalText}`;
+      }
+    } else {
+      cancelNativeVkReply(chatContainer);
+      if (reply && reply.platform === 'twitch' && reply.author && !finalText.toLowerCase().startsWith(`@${reply.author.toLowerCase()}`)) {
+        finalText = `@${reply.author}, ${finalText}`;
+      }
+    }
+
+    try {
+      input.focus();
+      const existing = (input.textContent || '').trim();
+      if (!(nativeReplyActivated && existing.length > 0)) {
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(input);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        document.execCommand('delete', false);
+      } else {
+        // Если нативный ответ VK сам вставил обращение в начало поля, ставим курсор в конец.
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(input);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        if (!/\s$/.test(input.textContent || '')) finalText = ` ${finalText}`;
+      }
+
+      document.execCommand('insertText', false, finalText);
+      if ((input.textContent || '').trim().length === 0) {
+        input.textContent = finalText;
+        input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: finalText }));
+      }
+
+      await new Promise((r) => setTimeout(r, 60));
+
+      if (submitBtn && !submitBtn.disabled) {
+        submitBtn.click();
+      } else {
+        input.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        }));
+      }
+
+      await new Promise((r) => setTimeout(r, 60));
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: 'VK: не удалось отправить сообщение' };
+    }
+  }
+
+  async function handleMultichatSend() {
+    if (mcSending) return;
+    const overlay = document.getElementById(TWITCH_OVERLAY_ID);
+    const input = overlay?.querySelector('.vkle-mc-input');
+    if (!input) return;
+
+    const text = input.value.replace(/\r/g, '').trim();
+    if (!text) return;
+
+    const cfg = getChannelTwitch();
+    const target = mcSendTarget;
+    const replySnapshot = mcReplyState ? { ...mcReplyState } : null;
+
+    mcSending = true;
+    input.value = '';
+    input.style.height = 'auto';
+    clearMultichatReply(true);
+    showMultichatNotice('');
+    updateMultichatComposerUi();
+
+    const tasks = [];
+    if (target === 'both' || target === 'twitch') {
+      tasks.push(sendToTwitchBridge(cfg.channel, text, replySnapshot).then((res) => ({ platform: 'Twitch', ...res })));
+    }
+    if (target === 'both' || target === 'vk') {
+      tasks.push(sendToVkChat(text, replySnapshot).then((res) => ({ platform: 'VK', ...res })));
+    }
+
+    const results = await Promise.all(tasks);
+    mcSending = false;
+    updateMultichatComposerUi();
+
+    const errors = results.filter((r) => !r.ok);
+    const anyOk = results.some((r) => r.ok);
+
+    if (errors.length) {
+      const msg = errors.map((e) => (errors.length > 1 || target === 'both' ? `${e.platform}: ${e.error}` : e.error)).join(' · ');
+      showMultichatNotice(msg, false);
+      if (!anyOk && !input.value) {
+        input.value = text;
+        input.style.height = 'auto';
+        input.style.height = `${Math.min(76, input.scrollHeight)}px`;
+      }
+    }
+
+    if (document.body.contains(input) && overlay.dataset.activeView === 'merged') {
+      input.focus();
+    }
+  }
+
   window.addEventListener('message', (e) => {
-    if (e.origin === 'https://www.twitch.tv' && e.data?.type === 'vkle:embed-ready') {
+    if (e.origin !== 'https://www.twitch.tv') return;
+    const d = e.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.type === 'vkle:embed-ready') {
       pushSettingsToTwitchEmbed();
+      pingTwitchEmbedAuth();
+    } else if (d.type === 'vkle:embed-painted') {
+      revealTwitchEmbedIframe();
+    } else if (d.type === 'vkle:embed-auth') {
+      twitchEmbedAuth = {
+        channel: String(d.channel || '').toLowerCase(),
+        loggedIn: !!d.loggedIn,
+        login: String(d.login || ''),
+      };
+      updateMultichatComposerUi();
+    } else if (d.type === 'vkle:send-twitch-result' && d.reqId) {
+      const entry = pendingTwitchSendReqs.get(d.reqId);
+      if (entry) {
+        pendingTwitchSendReqs.delete(d.reqId);
+        clearTimeout(entry.timer);
+        entry.resolve({ ok: !!d.ok, error: d.error || '', via: d.via || '' });
+      }
     }
   });
 
-  function layoutMultichatOverlay(overlay, chatContainer) {
-    const mcWrap = overlay.querySelector('.vkle-multichat-wrap');
-    if (!mcWrap || !chatContainer) return;
-    const box = chatContainer.querySelector('[class*="ChatBoxBase_wrapper_"]');
-    const cRect = chatContainer.getBoundingClientRect();
-    if (box && cRect.height > 80) {
-      const bRect = box.getBoundingClientRect();
-      const topPx = Math.max(30, Math.round(bRect.top - cRect.top));
-      const bottomPx = Math.max(0, Math.round(cRect.bottom - bRect.bottom));
-      mcWrap.style.top = `${topPx}px`;
-      mcWrap.style.bottom = `${bottomPx}px`;
+  function ensureTwitchEmbedIframe(overlay, channel) {
+    const embedWrap = overlay.querySelector('.vkle-embed-wrap');
+    if (!embedWrap || !channel) return;
+    const targetSrc = `https://www.twitch.tv/embed/${encodeURIComponent(channel)}/chat?parent=${encodeURIComponent(location.hostname)}&darkpopout`;
+    let iframe = embedWrap.querySelector('iframe');
+    if (!iframe || iframe.dataset.src !== targetSrc) {
+      twitchEmbedAuth = { channel, loggedIn: null, login: '' };
+      embedWrap.innerHTML = `
+        <div class="vkle-embed-loader">
+          <div class="vkle-embed-spinner"></div>
+          <span>Загрузка чата Twitch...</span>
+        </div>
+      `;
+      iframe = document.createElement('iframe');
+      iframe.className = 'vkle-embed-iframe';
+      iframe.dataset.src = targetSrc;
+      iframe.src = targetSrc;
+      iframe.setAttribute('allow', 'clipboard-write');
+      iframe.addEventListener('load', () => {
+        pushSettingsToTwitchEmbed();
+        pingTwitchEmbedAuth();
+        // Страховка на случай, если внутри iframe не пришло vkle:embed-painted.
+        setTimeout(() => revealTwitchEmbedIframe(overlay), 4500);
+      });
+      embedWrap.appendChild(iframe);
     } else {
-      mcWrap.style.top = '30px';
-      mcWrap.style.bottom = '96px';
+      pushSettingsToTwitchEmbed();
     }
   }
 
@@ -1956,8 +3141,8 @@
       overlay.innerHTML = `
         <div class="vkle-chat-bar">
           <div class="vkle-chat-tabs">
-            <button type="button" class="vkle-chat-tab" data-view="embed">Twitch</button>
             <button type="button" class="vkle-chat-tab" data-view="merged">Мульти</button>
+            <button type="button" class="vkle-chat-tab" data-view="embed">Twitch</button>
             <button type="button" class="vkle-chat-tab" data-view="vk">VK</button>
           </div>
           <span class="vkle-bar-meta">
@@ -1966,23 +3151,104 @@
           </span>
         </div>
         <div class="vkle-multichat-wrap" style="display:none;">
-          <div class="vkle-mc-list"></div>
-          <button type="button" class="vkle-mc-pause-btn">↓ Новые сообщения</button>
+          <div class="vkle-mc-list-wrap">
+            <div class="vkle-mc-list"></div>
+            <button type="button" class="vkle-mc-pause-btn">↓ Новые сообщения</button>
+          </div>
+          <div class="vkle-mc-composer" data-target="both">
+            <div class="vkle-mc-reply-bar">
+              <span class="vkle-mc-reply-text"></span>
+              <button type="button" class="vkle-mc-reply-close" title="Отменить ответ" aria-label="Отменить ответ">×</button>
+            </div>
+            <div class="vkle-mc-notice"></div>
+            <div class="vkle-mc-input-row">
+              <textarea class="vkle-mc-input" rows="1" maxlength="500" placeholder="Написать в оба чата..."></textarea>
+              <button type="button" class="vkle-mc-send-btn" title="Отправить (Enter)" aria-label="Отправить">${SEND_ICON_SVG}</button>
+            </div>
+            <div class="vkle-mc-footer">
+              <div class="vkle-mc-targets">
+                <button type="button" class="vkle-mc-target-btn active" data-target="both">Оба</button>
+                <button type="button" class="vkle-mc-target-btn" data-target="twitch">Twitch</button>
+                <button type="button" class="vkle-mc-target-btn" data-target="vk">VK</button>
+              </div>
+              <span class="vkle-mc-auth"></span>
+            </div>
+          </div>
         </div>
-        <div class="vkle-embed-wrap" style="display:none;"></div>
+        <div class="vkle-embed-wrap vkle-embed-hidden"></div>
       `;
 
       const mcList = overlay.querySelector('.vkle-mc-list');
       const pauseBtn = overlay.querySelector('.vkle-mc-pause-btn');
+      const mcInput = overlay.querySelector('.vkle-mc-input');
+      const mcSendBtn = overlay.querySelector('.vkle-mc-send-btn');
+      const mcReplyClose = overlay.querySelector('.vkle-mc-reply-close');
+      const mcComposer = overlay.querySelector('.vkle-mc-composer');
+
       mcList.addEventListener('scroll', () => {
         const nearBottom = mcList.scrollHeight - mcList.scrollTop - mcList.clientHeight < 48;
         multichatAutoScroll = nearBottom;
         if (nearBottom) pauseBtn.classList.remove('show');
       });
+      mcList.addEventListener('click', (e) => {
+        const replyBtn = e.target.closest('.vkle-mc-reply-btn');
+        if (!replyBtn) return;
+        e.stopPropagation();
+        const row = replyBtn.closest('.vkle-mc-row');
+        if (row) startMultichatReply(row);
+      });
       pauseBtn.addEventListener('click', () => {
         multichatAutoScroll = true;
         mcList.scrollTop = mcList.scrollHeight;
         pauseBtn.classList.remove('show');
+      });
+
+      // Защищаем набор текста от горячих клавиш плеера VK (Пробел, F, M, K и т.д.).
+      for (const evtName of ['keydown', 'keyup', 'keypress']) {
+        mcInput.addEventListener(evtName, (e) => {
+          if (evtName === 'keydown') {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              e.stopPropagation();
+              handleMultichatSend();
+              return;
+            }
+            if (e.key === 'Escape' && mcReplyState) {
+              e.preventDefault();
+              e.stopPropagation();
+              clearMultichatReply(true);
+              return;
+            }
+          }
+          e.stopPropagation();
+        });
+      }
+      mcInput.addEventListener('input', () => {
+        mcInput.style.height = 'auto';
+        mcInput.style.height = `${Math.min(76, mcInput.scrollHeight)}px`;
+      });
+      mcSendBtn.addEventListener('click', () => handleMultichatSend());
+      mcReplyClose.addEventListener('click', () => clearMultichatReply(true));
+
+      mcComposer.addEventListener('click', (e) => {
+        const targetBtn = e.target.closest('.vkle-mc-target-btn');
+        if (targetBtn) {
+          const nextTarget = targetBtn.dataset.target;
+          if (nextTarget === 'both' || nextTarget === 'twitch' || nextTarget === 'vk') {
+            mcSendTarget = nextTarget;
+            mcTargetBeforeReply = null;
+            updateMultichatComposerUi();
+            mcInput.focus();
+          }
+          return;
+        }
+        if (e.target.closest('[data-action="gotoTwitchLogin"]')) {
+          twitchViewOverride = null;
+          updateChannelTwitch({ mode: 'embed' });
+          syncTwitchChatUi();
+          const menu = document.getElementById(MENU_ID);
+          if (menu) renderSettingsMenuContent(menu);
+        }
       });
 
       overlay.querySelector('.vkle-chat-tabs').addEventListener('click', (e) => {
@@ -2001,52 +3267,48 @@
       });
 
       chatContainer.appendChild(overlay);
+      updateMultichatComposerUi();
     }
 
     const activeView = twitchViewOverride === 'vk' ? 'vk' : cfg.mode;
-    overlay.dataset.activeView = activeView;
-    for (const tab of overlay.querySelectorAll('.vkle-chat-tab')) {
-      tab.classList.toggle('active', tab.dataset.view === activeView);
-    }
-
-    const mcWrap = overlay.querySelector('.vkle-multichat-wrap');
-    const embedWrap = overlay.querySelector('.vkle-embed-wrap');
-
-    if (activeView === 'merged') {
-      mcWrap.style.display = 'flex';
-      embedWrap.style.display = 'none';
-      layoutMultichatOverlay(overlay, chatContainer);
-      if (mcWrap.dataset.seeded !== '1') {
-        mcWrap.dataset.seeded = '1';
-        multichatAutoScroll = true;
-        seenVkMcIds.clear();
-        seedVkMessagesIntoMultichat(chatContainer);
+      const prevView = overlay.dataset.activeView;
+      overlay.dataset.activeView = activeView;
+      for (const tab of overlay.querySelectorAll('.vkle-chat-tab')) {
+        tab.classList.toggle('active', tab.dataset.view === activeView);
       }
-      connectTwitchWs(cfg.channel);
-    } else if (activeView === 'embed') {
-      mcWrap.style.display = 'none';
-      embedWrap.style.display = 'block';
-      disconnectTwitchWs();
-      const targetSrc = `https://www.twitch.tv/embed/${encodeURIComponent(cfg.channel)}/chat?parent=${encodeURIComponent(location.hostname)}&darkpopout`;
-      let iframe = embedWrap.querySelector('iframe');
-      if (!iframe || iframe.dataset.src !== targetSrc) {
-        embedWrap.innerHTML = '';
-        iframe = document.createElement('iframe');
-        iframe.className = 'vkle-embed-iframe';
-        iframe.dataset.src = targetSrc;
-        iframe.src = targetSrc;
-        iframe.setAttribute('allow', 'clipboard-write');
-        iframe.addEventListener('load', pushSettingsToTwitchEmbed);
-        embedWrap.appendChild(iframe);
+
+      const mcWrap = overlay.querySelector('.vkle-multichat-wrap');
+      const embedWrap = overlay.querySelector('.vkle-embed-wrap');
+
+      // Держим embed iframe смонтированным и для «Twitch», и в фоне для «Мульти» —
+      // это даёт мгновенное переключение вкладок без белой вспышки и авторизованный мост отправки в Twitch.
+      ensureTwitchEmbedIframe(overlay, cfg.channel);
+
+      if (activeView === 'merged') {
+        mcWrap.style.display = 'flex';
+        embedWrap.classList.add('vkle-embed-hidden');
+        if (mcWrap.dataset.seeded !== '1') {
+          mcWrap.dataset.seeded = '1';
+          multichatAutoScroll = true;
+          seenVkMcIds.clear();
+          seedVkMessagesIntoMultichat(chatContainer);
+        }
+        connectTwitchWs(cfg.channel);
+        if (prevView !== 'merged' || twitchEmbedAuth.loggedIn === null) {
+          pingTwitchEmbedAuth();
+          updateMultichatComposerUi();
+        }
+      } else if (activeView === 'embed') {
+        mcWrap.style.display = 'none';
+        embedWrap.classList.remove('vkle-embed-hidden');
+        disconnectTwitchWs();
+        if (prevView !== 'embed') pushSettingsToTwitchEmbed();
       } else {
-        pushSettingsToTwitchEmbed();
+        // Временный просмотр чистого VK-чата (вкладка VK на панели быстрого переключения)
+        mcWrap.style.display = 'none';
+        embedWrap.classList.add('vkle-embed-hidden');
+        if (cfg.mode !== 'merged') disconnectTwitchWs();
       }
-    } else {
-      // Временный просмотр чистого VK-чата (вкладка VK на панели быстрого переключения)
-      mcWrap.style.display = 'none';
-      embedWrap.style.display = 'none';
-      if (cfg.mode !== 'merged') disconnectTwitchWs();
-    }
 
     updateTwitchStatusUi();
   }
@@ -3880,6 +5142,13 @@
     updateLoop();
   });
 
-  setInterval(updateLoop, 1000);
-  updateLoop();
+  function startVkMain() {
+    setInterval(updateLoop, 1000);
+    updateLoop();
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startVkMain, { once: true });
+  } else {
+    startVkMain();
+  }
 })();
