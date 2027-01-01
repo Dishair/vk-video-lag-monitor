@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.13
-// @description  VK Video Live Enhancer: переключатель Low Latency, антилаг (4.0 с) + анти-фриз 0.9x, авто-смена CDN, авторелоад (>10 с), выбор качества, постримовые компрессор и усиление голоса, авто-сбор баллов, inline-таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
+// @version      6.14
+// @description  VK Video Live Enhancer: подключение чата Twitch (мультичат с эмоутами Twitch+7TV и вкладка embed), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @run-at       document-idle
@@ -15,11 +15,15 @@
   const PANEL_ID = 'vk-lag-monitor-badge';
   const MENU_ID = 'vk-live-enhancer-menu';
   const STYLE_ID = 'vk-lag-monitor-style';
+  const TWITCH_OVERLAY_ID = 'vkle-twitch-overlay';
   const STORAGE_SETTINGS_KEY = 'vkle_settings_v1';
   const STORAGE_AUDIO_KEY = 'vkle_audio_channels_v1';
+  const STORAGE_TWITCH_KEY = 'vkle_twitch_channels_v1';
   const LEGACY_COMPRESSOR_KEY = 'vkle_compressor_channels_v1';
   const LEGACY_AUTO_KEY = 'vklm_auto_enabled';
   const AUDIO_CHANNELS_MAX = 300;
+  const TWITCH_CHANNELS_MAX = 300;
+  const MULTICHAT_MAX_MESSAGES = 250;
   const BONUS_CLAIM_COOLDOWN_MS = 5000;
 
   // Потолок адекватности: выше него лаг всё равно нечитаем для человека (и во
@@ -248,6 +252,84 @@
       channelAudioMap[ch] = next;
     }
     saveAudioMap(channelAudioMap);
+  }
+
+  // Постримовое (per-channel) хранение привязки чата Twitch: { channel: 'chipaev13', mode: 'off' | 'merged' | 'embed' }
+  const DEFAULT_CHANNEL_TWITCH = {
+    channel: '',
+    mode: 'off', // 'off' | 'merged' | 'embed'
+  };
+  const VALID_TWITCH_MODES = new Set(['off', 'merged', 'embed']);
+
+  function normalizeTwitchChannel(input) {
+    if (!input) return '';
+    let s = String(input).trim();
+    const urlMatch = s.match(/(?:twitch\.tv\/)([a-zA-Z0-9_]{1,25})/i);
+    if (urlMatch) s = urlMatch[1];
+    s = s.replace(/^[@#]+/, '').trim().toLowerCase();
+    return /^[a-z0-9_]{1,25}$/.test(s) ? s : '';
+  }
+
+  function normalizeChannelTwitch(raw) {
+    if (!raw || typeof raw !== 'object') return { ...DEFAULT_CHANNEL_TWITCH };
+    const channel = normalizeTwitchChannel(raw.channel);
+    const mode = VALID_TWITCH_MODES.has(raw.mode) ? raw.mode : 'off';
+    return { channel, mode: channel ? mode : 'off' };
+  }
+
+  function loadTwitchMap() {
+    const result = {};
+    try {
+      const raw = localStorage.getItem(STORAGE_TWITCH_KEY);
+      if (!raw) return result;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          const norm = normalizeChannelTwitch(v);
+          if (norm.channel) result[k] = norm;
+        }
+      }
+    } catch (e) {}
+    return result;
+  }
+
+  function saveTwitchMap(map) {
+    try {
+      const keys = Object.keys(map);
+      if (keys.length > TWITCH_CHANNELS_MAX) {
+        const trimmed = {};
+        for (const k of keys.slice(keys.length - TWITCH_CHANNELS_MAX)) trimmed[k] = map[k];
+        localStorage.setItem(STORAGE_TWITCH_KEY, JSON.stringify(trimmed));
+      } else {
+        localStorage.setItem(STORAGE_TWITCH_KEY, JSON.stringify(map));
+      }
+    } catch (e) {}
+  }
+
+  let channelTwitchMap = loadTwitchMap();
+
+  function getChannelTwitch() {
+    const ch = getChannelKey();
+    if (!ch || !channelTwitchMap[ch]) return { ...DEFAULT_CHANNEL_TWITCH };
+    return normalizeChannelTwitch(channelTwitchMap[ch]);
+  }
+
+  function updateChannelTwitch(patch) {
+    const ch = getChannelKey();
+    if (!ch) return;
+    const prev = getChannelTwitch();
+    const next = normalizeChannelTwitch({ ...prev, ...patch });
+    delete channelTwitchMap[ch];
+    if (next.channel) {
+      channelTwitchMap[ch] = next;
+    }
+    saveTwitchMap(channelTwitchMap);
+  }
+
+  function getSuggestedTwitchName() {
+    const ch = getChannelKey();
+    if (!ch || /^channel\d+$/i.test(ch)) return '';
+    return normalizeTwitchChannel(ch);
   }
 
   let settings = loadSettings();
@@ -604,6 +686,46 @@
         white-space: nowrap;
         font-variant-numeric: tabular-nums;
       }
+      #${MENU_ID} .vkle-input-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 0 5px 0;
+      }
+      #${MENU_ID} .vkle-input {
+        flex: 1;
+        min-width: 0;
+        height: 26px;
+        padding: 0 8px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: #2a2c32;
+        color: #fff;
+        font: 12px/1 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+        outline: none;
+        box-sizing: border-box;
+      }
+      #${MENU_ID} .vkle-input:focus {
+        border-color: #9146ff;
+      }
+      #${MENU_ID} .vkle-tw-status {
+        font-size: 11px;
+        color: rgba(255, 255, 255, 0.56);
+        padding: 2px 0 4px 0;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+      }
+      #${MENU_ID} .vkle-tw-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        flex: none;
+        background: #777;
+      }
+      #${MENU_ID} .vkle-tw-dot.ok { background: #3fd15e; }
+      #${MENU_ID} .vkle-tw-dot.warn { background: #ffb020; }
+      #${MENU_ID} .vkle-tw-dot.err { background: #ff4d4f; }
       #${MENU_ID} .vkle-status {
         margin-top: 8px;
         padding-top: 7px;
@@ -669,6 +791,195 @@
       }
       html.vklm-chat-zebra [data-test-id="chatContainer"] [class*="ChatBoxBase_root_"] > div > div:nth-child(even) [data-test-id="ChatMessage:root"] {
         background: rgba(255, 255, 255, 0.032);
+      }
+
+      /* Интеграция чата Twitch (Мультичат + Вкладка Embed) */
+      [data-test-id="chatContainer"].vkle-has-twitch {
+        position: relative !important;
+      }
+      #${TWITCH_OVERLAY_ID} {
+        position: absolute;
+        inset: 0;
+        z-index: 25;
+        pointer-events: none;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-chat-bar {
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 28px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 0 8px;
+        background: var(--vkui--color_background_secondary, #1a1b1f);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        font: 11px/1 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+        color: #ddd;
+        pointer-events: auto;
+        box-sizing: border-box;
+        z-index: 3;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-chat-tabs {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-chat-tab {
+        border: none;
+        background: transparent;
+        color: rgba(255, 255, 255, 0.62);
+        font: 11px/1 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+        padding: 4px 7px;
+        border-radius: 5px;
+        cursor: pointer;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-chat-tab:hover {
+        color: #fff;
+        background: rgba(255, 255, 255, 0.08);
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-chat-tab.active {
+        background: #9146ff;
+        color: #fff;
+        font-weight: 600;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-chat-tab[data-view="vk"].active {
+        background: #2d81e0;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-bar-meta {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+        color: rgba(255, 255, 255, 0.62);
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-bar-chan {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 110px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-tw-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        flex: none;
+        background: #777;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-tw-dot.ok { background: #3fd15e; }
+      #${TWITCH_OVERLAY_ID} .vkle-tw-dot.warn { background: #ffb020; }
+      #${TWITCH_OVERLAY_ID} .vkle-tw-dot.err { background: #ff4d4f; }
+      #${TWITCH_OVERLAY_ID} .vkle-multichat-wrap {
+        position: absolute;
+        left: 0;
+        right: 0;
+        background: var(--vkui--color_background_content, #141416);
+        pointer-events: auto;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-list {
+        flex: 1;
+        overflow-y: auto;
+        overflow-x: hidden;
+        padding: 4px 0;
+        font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+        font-size: var(--vklm-chat-font-size, 14px);
+        line-height: 1.4;
+        color: var(--vkui--color_text_primary, #e1e3e6);
+        word-break: break-word;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-row {
+        padding: 5px 10px;
+      }
+      html.vklm-chat-zebra #${TWITCH_OVERLAY_ID} .vkle-mc-row {
+        border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+      }
+      html.vklm-chat-zebra #${TWITCH_OVERLAY_ID} .vkle-mc-row:nth-child(even) {
+        background: rgba(255, 255, 255, 0.032);
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-row.vkle-mc-sys {
+        font-size: 11px;
+        color: rgba(255, 255, 255, 0.48);
+        padding: 4px 10px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-row.vkle-mc-action .vkle-mc-body {
+        font-style: italic;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-plat-ico {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 14px;
+        height: 14px;
+        vertical-align: -2px;
+        margin-right: 4px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-tw-badge {
+        display: inline-block;
+        font-size: 9px;
+        font-weight: 700;
+        line-height: 1;
+        padding: 2px 3px;
+        border-radius: 3px;
+        margin-right: 4px;
+        vertical-align: 1px;
+        color: #fff;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-tw-badge.b-broadcaster { background: #e91916; }
+      #${TWITCH_OVERLAY_ID} .vkle-tw-badge.b-mod { background: #00ad03; }
+      #${TWITCH_OVERLAY_ID} .vkle-tw-badge.b-vip { background: #e005b9; }
+      #${TWITCH_OVERLAY_ID} .vkle-tw-badge.b-sub { background: #772ce8; }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-author {
+        font-weight: 600;
+        margin-right: 4px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-author [class*="ChatBadge_root_"] {
+        display: inline-flex;
+        vertical-align: -2px;
+        margin-right: 3px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-tw-emote {
+        height: 1.55em;
+        width: auto;
+        vertical-align: middle;
+        margin: -3px 1px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-pause-btn {
+        position: absolute;
+        left: 50%;
+        bottom: 10px;
+        transform: translateX(-50%);
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        background: rgba(24, 24, 28, 0.92);
+        color: #fff;
+        font-size: 11px;
+        padding: 5px 11px;
+        border-radius: 14px;
+        cursor: pointer;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+        display: none;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-pause-btn.show {
+        display: inline-block;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-embed-wrap {
+        position: absolute;
+        top: 28px;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        background: #18181b;
+        pointer-events: auto;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-embed-iframe {
+        width: 100%;
+        height: 100%;
+        border: 0;
+        display: block;
       }
     `;
     document.head.appendChild(style);
@@ -799,12 +1110,14 @@
   function stampMessage(msgEl) {
     if (!msgEl || msgEl.nodeType !== 1) return;
     const mainContent = msgEl.querySelector('[data-role="messageMainContent"]');
-    if (!mainContent || mainContent.querySelector('.vklm-chat-ts')) return;
-
-    const tsEl = document.createElement('span');
-    tsEl.className = 'vklm-chat-ts';
-    tsEl.textContent = getMessageTimestampText(msgEl);
-    mainContent.insertBefore(tsEl, mainContent.firstChild);
+    if (!mainContent) return;
+    if (!mainContent.querySelector('.vklm-chat-ts')) {
+      const tsEl = document.createElement('span');
+      tsEl.className = 'vklm-chat-ts';
+      tsEl.textContent = getMessageTimestampText(msgEl);
+      mainContent.insertBefore(tsEl, mainContent.firstChild);
+    }
+    mirrorVkMessageToMultichat(msgEl);
   }
 
   function stampAllMessages(root) {
@@ -848,6 +1161,645 @@
       }
     });
     chatObserver.observe(container, { childList: true, subtree: true });
+  }
+
+  // --- Интеграция чата Twitch (анонимный IRC WebSocket + 7TV эмоуты + Embed iframe) ---
+  const TWITCH_DEFAULT_COLORS = [
+    '#ff6b6b', '#4dabf7', '#51cf66', '#ffd43b', '#cc5de8',
+    '#ff922b', '#20c997', '#74c0fc', '#f06595', '#a9e34b',
+    '#66d9e8', '#ffa94d', '#b197fc', '#63e6be', '#f783ac',
+  ];
+  const TWITCH_ICON_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="#9146ff" d="M3.1 1L1 3.8v9.8h3.4V15h1.9l1.8-1.4h2.8L15 9.8V1H3.1zm10.4 8.1l-2.1 2.1H8.2l-1.9 1.5v-1.5H3.9V2.4h9.6v6.7z"/><path fill="#9146ff" d="M10.7 4.4h1.3v3.8h-1.3zm-3.4 0h1.3v3.8H7.3z"/></svg>';
+  const VK_ICON_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#0077ff"/><path fill="#fff" d="M8.6 11.4c-3.3 0-5.2-2.2-5.3-5.9h1.7c.1 2.7 1.3 3.9 2.2 4.1V5.5h1.6v2.3c.9-.1 1.9-1.1 2.2-2.3h1.6c-.2 1.5-1.2 2.6-1.9 3 .7.3 1.8 1.3 2.2 2.9h-1.8c-.4-1.2-1.3-2.1-2.3-2.2v2.2h-.2z"/></svg>';
+
+  let twitchWs = null;
+  let twitchWsChannel = '';
+  let twitchWsState = 'off'; // 'off' | 'connecting' | 'connected' | 'reconnecting'
+  let twitchReconnectTimer = null;
+  let twitchReconnectDelay = 2000;
+  let twitchViewOverride = null; // null | 'vk' (в режиме embed можно временно переключиться на вкладку VK без выгрузки iframe)
+  let twitchActiveChannelKey = null;
+  let multichatAutoScroll = true;
+  const seenVkMcIds = new Set();
+
+  // Кэш 7TV-эмоутов (глобальные + по Twitch room-id).
+  let sevenTvGlobalMap = null;
+  let sevenTvGlobalLoading = false;
+  const sevenTvChannelMaps = new Map(); // roomId -> Map(name -> url)
+  const sevenTvLoadingRooms = new Set();
+
+  function pickTwitchColor(nick) {
+    let h = 0;
+    for (let i = 0; i < nick.length; i++) h = (h * 31 + nick.charCodeAt(i)) | 0;
+    return TWITCH_DEFAULT_COLORS[Math.abs(h) % TWITCH_DEFAULT_COLORS.length];
+  }
+
+  function extract7tvUrl(emote) {
+    const host = emote?.data?.host;
+    if (!host || !host.url || !Array.isArray(host.files) || !host.files.length) return '';
+    const pref = host.files.find((f) => f.name === '2x.webp') ||
+      host.files.find((f) => f.name === '1x.webp') ||
+      host.files.find((f) => f.format === 'WEBP') ||
+      host.files[0];
+    const base = host.url.startsWith('//') ? `https:${host.url}` : host.url;
+    return `${base}/${pref.name}`;
+  }
+
+  function load7tvGlobal() {
+    if (sevenTvGlobalMap || sevenTvGlobalLoading) return;
+    sevenTvGlobalLoading = true;
+    fetch('https://7tv.io/v3/emote-sets/global')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        const map = new Map();
+        for (const em of data?.emotes || []) {
+          const url = extract7tvUrl(em);
+          if (em?.name && url) map.set(em.name, url);
+        }
+        sevenTvGlobalMap = map;
+      })
+      .catch(() => {})
+      .finally(() => { sevenTvGlobalLoading = false; });
+  }
+
+  function load7tvChannel(roomId) {
+    if (!roomId || sevenTvChannelMaps.has(roomId) || sevenTvLoadingRooms.has(roomId)) return;
+    sevenTvLoadingRooms.add(roomId);
+    load7tvGlobal();
+    fetch(`https://7tv.io/v3/users/twitch/${encodeURIComponent(roomId)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        const map = new Map();
+        for (const em of data?.emote_set?.emotes || []) {
+          const url = extract7tvUrl(em);
+          if (em?.name && url) map.set(em.name, url);
+        }
+        sevenTvChannelMaps.set(roomId, map);
+        updateTwitchStatusUi();
+      })
+      .catch(() => {
+        sevenTvChannelMaps.set(roomId, new Map());
+      })
+      .finally(() => { sevenTvLoadingRooms.delete(roomId); });
+  }
+
+  function parseIrcTags(rawTagStr) {
+    const tags = {};
+    if (!rawTagStr) return tags;
+    for (const pair of rawTagStr.split(';')) {
+      const idx = pair.indexOf('=');
+      if (idx === -1) continue;
+      const k = pair.slice(0, idx);
+      const v = pair.slice(idx + 1)
+        .replace(/\\s/g, ' ')
+        .replace(/\\:/g, ';')
+        .replace(/\\r/g, '\r')
+        .replace(/\\n/g, '\n')
+        .replace(/\\\\/g, '\\');
+      tags[k] = v;
+    }
+    return tags;
+  }
+
+  function parseTwitchEmoteRanges(emotesTag) {
+    const ranges = [];
+    if (!emotesTag) return ranges;
+    for (const part of emotesTag.split('/')) {
+      const colon = part.indexOf(':');
+      if (colon === -1) continue;
+      const id = part.slice(0, colon);
+      const posList = part.slice(colon + 1).split(',');
+      for (const pos of posList) {
+        const [s, e] = pos.split('-').map(Number);
+        if (Number.isFinite(s) && Number.isFinite(e) && e >= s) {
+          ranges.push({ id, start: s, end: e });
+        }
+      }
+    }
+    ranges.sort((a, b) => a.start - b.start);
+    return ranges;
+  }
+
+  function parseIrcPrivmsg(line) {
+    let rest = line;
+    let tags = {};
+    if (rest.startsWith('@')) {
+      const sp = rest.indexOf(' ');
+      if (sp === -1) return null;
+      tags = parseIrcTags(rest.slice(1, sp));
+      rest = rest.slice(sp + 1);
+    }
+    const privIdx = rest.indexOf(' PRIVMSG #');
+    if (privIdx === -1) {
+      if (rest.includes(' ROOMSTATE #') && tags['room-id']) {
+        return { type: 'roomstate', roomId: tags['room-id'] };
+      }
+      return null;
+    }
+    const prefix = rest.slice(0, privIdx);
+    const loginMatch = prefix.match(/^:([^!]+)!/);
+    const login = loginMatch ? loginMatch[1] : '';
+    const msgColon = rest.indexOf(' :', privIdx);
+    if (msgColon === -1) return null;
+    let text = rest.slice(msgColon + 2);
+    let isAction = false;
+    if (text.startsWith('\u0001ACTION ') && text.endsWith('\u0001')) {
+      isAction = true;
+      text = text.slice(8, -1);
+    }
+    return {
+      type: 'privmsg',
+      tags,
+      login,
+      displayName: tags['display-name'] || login || 'TwitchUser',
+      color: tags.color || pickTwitchColor(login || tags['display-name'] || 'tw'),
+      roomId: tags['room-id'] || '',
+      text,
+      isAction,
+      emotes: parseTwitchEmoteRanges(tags.emotes),
+    };
+  }
+
+  function appendTextWith7tvEmotes(parent, textSegment, roomId) {
+    if (!textSegment) return;
+    const chMap = roomId ? sevenTvChannelMaps.get(roomId) : null;
+    if ((!chMap || !chMap.size) && (!sevenTvGlobalMap || !sevenTvGlobalMap.size)) {
+      parent.appendChild(document.createTextNode(textSegment));
+      return;
+    }
+    const tokens = textSegment.split(/(\s+)/);
+    for (const tok of tokens) {
+      if (!tok) continue;
+      const url = (chMap && chMap.get(tok)) || (sevenTvGlobalMap && sevenTvGlobalMap.get(tok));
+      if (url) {
+        const img = document.createElement('img');
+        img.className = 'vkle-tw-emote';
+        img.src = url;
+        img.alt = tok;
+        img.title = tok;
+        img.loading = 'lazy';
+        parent.appendChild(img);
+      } else {
+        parent.appendChild(document.createTextNode(tok));
+      }
+    }
+  }
+
+  function buildTwitchMessageBody(text, emotes, roomId) {
+    const frag = document.createDocumentFragment();
+    const chars = Array.from(text); // Twitch emote offsets are Unicode codepoint indices!
+    if (!emotes || !emotes.length) {
+      appendTextWith7tvEmotes(frag, text, roomId);
+      return frag;
+    }
+    let cursor = 0;
+    for (const em of emotes) {
+      if (em.start > cursor) {
+        appendTextWith7tvEmotes(frag, chars.slice(cursor, em.start).join(''), roomId);
+      }
+      const code = chars.slice(em.start, em.end + 1).join('');
+      const img = document.createElement('img');
+      img.className = 'vkle-tw-emote';
+      img.src = `https://static-cdn.jtvnw.net/emoticons/v2/${encodeURIComponent(em.id)}/default/dark/1.0`;
+      img.alt = code;
+      img.title = code;
+      img.loading = 'lazy';
+      frag.appendChild(img);
+      cursor = em.end + 1;
+    }
+    if (cursor < chars.length) {
+      appendTextWith7tvEmotes(frag, chars.slice(cursor).join(''), roomId);
+    }
+    return frag;
+  }
+
+  function buildTwitchBadgesFragment(badgesTag) {
+    const frag = document.createDocumentFragment();
+    if (!badgesTag) return frag;
+    const defs = [
+      ['broadcaster', 'b-broadcaster', '★', 'Стример'],
+      ['moderator', 'b-mod', 'M', 'Модератор'],
+      ['vip', 'b-vip', 'VIP', 'VIP'],
+      ['subscriber', 'b-sub', 'SUB', 'Подписчик'],
+    ];
+    for (const [key, cls, label, title] of defs) {
+      if (badgesTag.includes(`${key}/`)) {
+        const b = document.createElement('span');
+        b.className = `vkle-tw-badge ${cls}`;
+        b.textContent = label;
+        b.title = title;
+        frag.appendChild(b);
+      }
+    }
+    return frag;
+  }
+
+  function getMultichatListEl() {
+    return document.querySelector(`#${TWITCH_OVERLAY_ID} .vkle-mc-list`);
+  }
+
+  function trimAndScrollMultichat(listEl) {
+    if (!listEl) return;
+    while (listEl.children.length > MULTICHAT_MAX_MESSAGES) {
+      listEl.removeChild(listEl.firstElementChild);
+    }
+    const pauseBtn = document.querySelector(`#${TWITCH_OVERLAY_ID} .vkle-mc-pause-btn`);
+    if (multichatAutoScroll) {
+      listEl.scrollTop = listEl.scrollHeight;
+      pauseBtn?.classList.remove('show');
+    } else {
+      pauseBtn?.classList.add('show');
+    }
+  }
+
+  function appendMultichatSystemNote(text) {
+    const listEl = getMultichatListEl();
+    if (!listEl) return;
+    const row = document.createElement('div');
+    row.className = 'vkle-mc-row vkle-mc-sys';
+    row.textContent = text;
+    listEl.appendChild(row);
+    trimAndScrollMultichat(listEl);
+  }
+
+  function appendTwitchMessageToMultichat(parsed) {
+    const listEl = getMultichatListEl();
+    if (!listEl) return;
+    const row = document.createElement('div');
+    row.className = `vkle-mc-row${parsed.isAction ? ' vkle-mc-action' : ''}`;
+
+    const ts = document.createElement('span');
+    ts.className = 'vklm-chat-ts';
+    ts.textContent = formatTimestamp(new Date());
+    row.appendChild(ts);
+
+    const ico = document.createElement('span');
+    ico.className = 'vkle-plat-ico';
+    ico.title = 'Twitch';
+    ico.innerHTML = TWITCH_ICON_SVG;
+    row.appendChild(ico);
+
+    row.appendChild(buildTwitchBadgesFragment(parsed.tags.badges));
+
+    const author = document.createElement('span');
+    author.className = 'vkle-mc-author';
+    author.style.color = parsed.color;
+    author.textContent = parsed.isAction ? parsed.displayName : `${parsed.displayName}:`;
+    row.appendChild(author);
+
+    const body = document.createElement('span');
+    body.className = 'vkle-mc-body';
+    if (parsed.isAction) body.style.color = parsed.color;
+    body.appendChild(buildTwitchMessageBody(parsed.text, parsed.emotes, parsed.roomId));
+    row.appendChild(body);
+
+    listEl.appendChild(row);
+    trimAndScrollMultichat(listEl);
+  }
+
+  function mirrorVkMessageToMultichat(msgEl) {
+    const cfg = getChannelTwitch();
+    if (cfg.mode !== 'merged' || !cfg.channel) return;
+    const listEl = getMultichatListEl();
+    if (!listEl || !msgEl) return;
+
+    const msgId = msgEl.getAttribute('data-message-id');
+    if (msgId) {
+      if (seenVkMcIds.has(msgId)) return;
+      seenVkMcIds.add(msgId);
+      if (seenVkMcIds.size > 1000) {
+        const first = seenVkMcIds.values().next().value;
+        seenVkMcIds.delete(first);
+      }
+    }
+
+    const mainContent = msgEl.querySelector('[data-role="messageMainContent"]');
+    if (!mainContent) return;
+
+    const row = document.createElement('div');
+    row.className = 'vkle-mc-row';
+
+    const ts = document.createElement('span');
+    ts.className = 'vklm-chat-ts';
+    ts.textContent = getMessageTimestampText(msgEl);
+    row.appendChild(ts);
+
+    const ico = document.createElement('span');
+    ico.className = 'vkle-plat-ico';
+    ico.title = 'VK Video Live';
+    ico.innerHTML = VK_ICON_SVG;
+    row.appendChild(ico);
+
+    const authorEl = mainContent.querySelector('[data-role="messageAuthor"]');
+    if (authorEl) {
+      const aWrap = document.createElement('span');
+      aWrap.className = 'vkle-mc-author';
+      for (const badge of authorEl.querySelectorAll('[class*="ChatBadge_root_"]')) {
+        aWrap.appendChild(badge.cloneNode(true));
+      }
+      const nameEl = authorEl.querySelector('[class*="ChatMessageAuthorPanel_name_"]');
+      if (nameEl) {
+        const nameSpan = document.createElement('span');
+        nameSpan.style.color = nameEl.style.color || '#b8aaff';
+        nameSpan.textContent = nameEl.textContent;
+        aWrap.appendChild(nameSpan);
+      }
+      row.appendChild(aWrap);
+    }
+
+    const markupEl = mainContent.querySelector('[data-role="markup"]');
+    if (markupEl) {
+      const clone = markupEl.cloneNode(true);
+      clone.classList.add('vkle-mc-body');
+      row.appendChild(clone);
+    }
+
+    listEl.appendChild(row);
+    trimAndScrollMultichat(listEl);
+  }
+
+  function seedVkMessagesIntoMultichat(chatContainer) {
+    if (!chatContainer) return;
+    const msgs = Array.from(chatContainer.querySelectorAll('[data-test-id="ChatMessage:root"]'));
+    for (const m of msgs.slice(-30)) {
+      mirrorVkMessageToMultichat(m);
+    }
+  }
+
+  function disconnectTwitchWs() {
+    if (twitchReconnectTimer) {
+      clearTimeout(twitchReconnectTimer);
+      twitchReconnectTimer = null;
+    }
+    if (twitchWs) {
+      try {
+        twitchWs.onclose = null;
+        twitchWs.onerror = null;
+        twitchWs.onmessage = null;
+        twitchWs.close();
+      } catch (e) {}
+      twitchWs = null;
+    }
+    twitchWsChannel = '';
+    twitchWsState = 'off';
+    updateTwitchStatusUi();
+  }
+
+  function connectTwitchWs(channel) {
+    if (!channel) {
+      disconnectTwitchWs();
+      return;
+    }
+    if (twitchWs && twitchWsChannel === channel && (twitchWsState === 'connected' || twitchWsState === 'connecting')) {
+      return;
+    }
+    disconnectTwitchWs();
+    twitchWsChannel = channel;
+    twitchWsState = 'connecting';
+    updateTwitchStatusUi();
+    load7tvGlobal();
+
+    let ws;
+    try {
+      ws = new WebSocket('wss://irc-ws.chat.twitch.tv:443');
+    } catch (e) {
+      twitchWsState = 'reconnecting';
+      updateTwitchStatusUi();
+      return;
+    }
+    twitchWs = ws;
+
+    ws.onopen = () => {
+      if (twitchWs !== ws) return;
+      twitchReconnectDelay = 2000;
+      ws.send('CAP REQ :twitch.tv/tags twitch.tv/commands');
+      ws.send('PASS SCHMOOPIIE');
+      ws.send(`NICK justinfan${10000 + Math.floor(Math.random() * 89999)}`);
+      ws.send(`JOIN #${channel}`);
+    };
+
+    ws.onmessage = (evt) => {
+      if (twitchWs !== ws) return;
+      const lines = String(evt.data || '').split('\r\n');
+      for (const line of lines) {
+        if (!line) continue;
+        if (line.startsWith('PING')) {
+          ws.send(line.replace('PING', 'PONG'));
+          continue;
+        }
+        if (line.includes(` JOIN #${channel}`)) {
+          twitchWsState = 'connected';
+          updateTwitchStatusUi();
+          appendMultichatSystemNote(`Twitch: подключён к #${channel}`);
+          continue;
+        }
+        const parsed = parseIrcPrivmsg(line);
+        if (!parsed) continue;
+        if (parsed.roomId) load7tvChannel(parsed.roomId);
+        if (parsed.type === 'privmsg') {
+          if (twitchWsState !== 'connected') {
+            twitchWsState = 'connected';
+            updateTwitchStatusUi();
+          }
+          appendTwitchMessageToMultichat(parsed);
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (twitchWs !== ws) return;
+      try { ws.close(); } catch (e) {}
+    };
+
+    ws.onclose = () => {
+      if (twitchWs !== ws) return;
+      twitchWs = null;
+      const cfg = getChannelTwitch();
+      if (cfg.mode !== 'merged' || cfg.channel !== channel) {
+        twitchWsState = 'off';
+        updateTwitchStatusUi();
+        return;
+      }
+      twitchWsState = 'reconnecting';
+      updateTwitchStatusUi();
+      twitchReconnectTimer = setTimeout(() => {
+        twitchReconnectTimer = null;
+        const latest = getChannelTwitch();
+        if (latest.mode === 'merged' && latest.channel === channel) {
+          connectTwitchWs(channel);
+        }
+      }, twitchReconnectDelay);
+      twitchReconnectDelay = Math.min(15000, twitchReconnectDelay * 2);
+    };
+  }
+
+  function getTwitchStatusMeta() {
+    const cfg = getChannelTwitch();
+    if (!cfg.channel || cfg.mode === 'off') return { cls: '', text: 'Выкл' };
+    if (cfg.mode === 'embed') return { cls: 'ok', text: `Вкладка #${cfg.channel}` };
+    if (twitchWsState === 'connected') return { cls: 'ok', text: `Подключён к #${cfg.channel}` };
+    if (twitchWsState === 'connecting') return { cls: 'warn', text: `Подключение к #${cfg.channel}...` };
+    if (twitchWsState === 'reconnecting') return { cls: 'err', text: `Переподключение к #${cfg.channel}...` };
+    return { cls: '', text: `#${cfg.channel}` };
+  }
+
+  function updateTwitchStatusUi() {
+    const meta = getTwitchStatusMeta();
+    const overlayDot = document.querySelector(`#${TWITCH_OVERLAY_ID} .vkle-tw-dot`);
+    if (overlayDot) overlayDot.className = `vkle-tw-dot ${meta.cls}`;
+    const menuStatus = document.querySelector(`#${MENU_ID} .vkle-tw-status`);
+    if (menuStatus) {
+      menuStatus.innerHTML = `<span class="vkle-tw-dot ${meta.cls}"></span><span>${meta.text}</span>`;
+    }
+  }
+
+  function removeTwitchOverlay() {
+    const existing = document.getElementById(TWITCH_OVERLAY_ID);
+    if (existing) {
+      existing.parentElement?.classList.remove('vkle-has-twitch');
+      existing.remove();
+    }
+    seenVkMcIds.clear();
+  }
+
+  function layoutMultichatOverlay(overlay, chatContainer) {
+    const mcWrap = overlay.querySelector('.vkle-multichat-wrap');
+    if (!mcWrap || !chatContainer) return;
+    const box = chatContainer.querySelector('[class*="ChatBoxBase_wrapper_"]');
+    const cRect = chatContainer.getBoundingClientRect();
+    if (box && cRect.height > 80) {
+      const bRect = box.getBoundingClientRect();
+      const topPx = Math.max(28, Math.round(bRect.top - cRect.top));
+      const bottomPx = Math.max(0, Math.round(cRect.bottom - bRect.bottom));
+      mcWrap.style.top = `${topPx}px`;
+      mcWrap.style.bottom = `${bottomPx}px`;
+    } else {
+      mcWrap.style.top = '28px';
+      mcWrap.style.bottom = '96px';
+    }
+  }
+
+  function syncTwitchChatUi() {
+    const curVkChan = getChannelKey();
+    if (curVkChan !== twitchActiveChannelKey) {
+      twitchActiveChannelKey = curVkChan;
+      twitchViewOverride = null;
+      disconnectTwitchWs();
+      removeTwitchOverlay();
+    }
+
+    const cfg = getChannelTwitch();
+    const chatContainer = document.querySelector('[data-test-id="chatContainer"]');
+
+    if (!cfg.channel || cfg.mode === 'off' || !chatContainer) {
+      disconnectTwitchWs();
+      removeTwitchOverlay();
+      return;
+    }
+
+    chatContainer.classList.add('vkle-has-twitch');
+    let overlay = document.getElementById(TWITCH_OVERLAY_ID);
+    if (overlay && (overlay.parentElement !== chatContainer || overlay.dataset.channel !== cfg.channel)) {
+      removeTwitchOverlay();
+      overlay = null;
+    }
+
+    if (!overlay) {
+      overlay = document.createElement('div');
+      overlay.id = TWITCH_OVERLAY_ID;
+      overlay.dataset.channel = cfg.channel;
+      overlay.innerHTML = `
+        <div class="vkle-chat-bar">
+          <div class="vkle-chat-tabs">
+            <button type="button" class="vkle-chat-tab" data-view="vk">VK</button>
+            <button type="button" class="vkle-chat-tab" data-view="merged">Мульти</button>
+            <button type="button" class="vkle-chat-tab" data-view="embed">Twitch</button>
+          </div>
+          <span class="vkle-bar-meta">
+            <span class="vkle-tw-dot"></span>
+            <span class="vkle-bar-chan">#${cfg.channel}</span>
+          </span>
+        </div>
+        <div class="vkle-multichat-wrap" style="display:none;">
+          <div class="vkle-mc-list"></div>
+          <button type="button" class="vkle-mc-pause-btn">↓ Новые сообщения</button>
+        </div>
+        <div class="vkle-embed-wrap" style="display:none;"></div>
+      `;
+
+      const mcList = overlay.querySelector('.vkle-mc-list');
+      const pauseBtn = overlay.querySelector('.vkle-mc-pause-btn');
+      mcList.addEventListener('scroll', () => {
+        const nearBottom = mcList.scrollHeight - mcList.scrollTop - mcList.clientHeight < 48;
+        multichatAutoScroll = nearBottom;
+        if (nearBottom) pauseBtn.classList.remove('show');
+      });
+      pauseBtn.addEventListener('click', () => {
+        multichatAutoScroll = true;
+        mcList.scrollTop = mcList.scrollHeight;
+        pauseBtn.classList.remove('show');
+      });
+
+      overlay.querySelector('.vkle-chat-tabs').addEventListener('click', (e) => {
+        const btn = e.target.closest('.vkle-chat-tab');
+        if (!btn) return;
+        const view = btn.dataset.view;
+        if (view === 'vk') {
+          twitchViewOverride = 'vk';
+        } else if (view === 'merged' || view === 'embed') {
+          twitchViewOverride = null;
+          updateChannelTwitch({ mode: view });
+        }
+        syncTwitchChatUi();
+        const menu = document.getElementById(MENU_ID);
+        if (menu) renderSettingsMenuContent(menu);
+      });
+
+      chatContainer.appendChild(overlay);
+    }
+
+    const activeView = twitchViewOverride === 'vk' ? 'vk' : cfg.mode;
+    for (const tab of overlay.querySelectorAll('.vkle-chat-tab')) {
+      tab.classList.toggle('active', tab.dataset.view === activeView);
+    }
+
+    const mcWrap = overlay.querySelector('.vkle-multichat-wrap');
+    const embedWrap = overlay.querySelector('.vkle-embed-wrap');
+
+    if (activeView === 'merged') {
+      mcWrap.style.display = 'flex';
+      embedWrap.style.display = 'none';
+      layoutMultichatOverlay(overlay, chatContainer);
+      if (mcWrap.dataset.seeded !== '1') {
+        mcWrap.dataset.seeded = '1';
+        multichatAutoScroll = true;
+        seenVkMcIds.clear();
+        seedVkMessagesIntoMultichat(chatContainer);
+      }
+      connectTwitchWs(cfg.channel);
+    } else if (activeView === 'embed') {
+      mcWrap.style.display = 'none';
+      embedWrap.style.display = 'block';
+      disconnectTwitchWs();
+      const targetSrc = `https://www.twitch.tv/embed/${encodeURIComponent(cfg.channel)}/chat?parent=${encodeURIComponent(location.hostname)}&darkpopout`;
+      let iframe = embedWrap.querySelector('iframe');
+      if (!iframe || iframe.dataset.src !== targetSrc) {
+        embedWrap.innerHTML = '';
+        iframe = document.createElement('iframe');
+        iframe.className = 'vkle-embed-iframe';
+        iframe.dataset.src = targetSrc;
+        iframe.src = targetSrc;
+        iframe.setAttribute('allow', 'clipboard-write');
+        embedWrap.appendChild(iframe);
+      }
+    } else {
+      // Временный просмотр чистого VK-чата (вкладка VK на панели быстрого переключения)
+      mcWrap.style.display = 'none';
+      embedWrap.style.display = 'none';
+      if (cfg.mode !== 'merged') disconnectTwitchWs();
+    }
+
+    updateTwitchStatusUi();
   }
 
   // --- Аудио-движок (Web Audio API): постримовые Компрессор + Усиление голоса ---
@@ -1927,6 +2879,7 @@
     player: true,
     audio: false,
     chat: true,
+    twitch: false,
     noise: false,
   };
 
@@ -1962,6 +2915,12 @@
     const chAudio = getChannelAudio();
     const audioActiveCount = (chAudio.compressor ? 1 : 0) + (chAudio.voiceBoost ? 1 : 0);
     const audioTitle = chKey ? `Звук (${chKey})` : 'Звук канала';
+    const chTwitch = getChannelTwitch();
+    const suggestedTw = getSuggestedTwitchName();
+    const twBadgeText = chTwitch.mode === 'off'
+      ? 'выкл'
+      : (chTwitch.mode === 'merged' ? 'мульти' : 'вкладка');
+    const twMeta = getTwitchStatusMeta();
     const bonusSuffix = claimedBonusesCount > 0 ? ` · Бонусов: ${claimedBonusesCount}` : '';
     const rttSuffix = typeof lastStatusInfo.rttMs === 'number' ? ` · ${lastStatusInfo.rttMs} мс` : '';
     const cdnLine = (cdnFeedbackText && Date.now() < cdnFeedbackUntil)
@@ -2098,6 +3057,31 @@
       ${uiExpanded.chat ? `
         <div class="vkle-section-body">
           <div class="vkle-row">
+            <span class="vkle-group-toggle" data-collapse="twitch" title="Подключение чата Twitch для этого канала (мультичат или отдельная вкладка)">
+              <span class="vkle-caret">${uiExpanded.twitch ? '▾' : '▸'}</span>
+              <span>Twitch-чат</span>
+              <span class="vkle-count">${twBadgeText}</span>
+            </span>
+          </div>
+          ${uiExpanded.twitch ? `
+            <div class="vkle-tree">
+              <div class="vkle-input-row">
+                <input type="text" class="vkle-input" data-input="twitchChannel" placeholder="${suggestedTw ? `ник (напр. ${suggestedTw})` : 'ник или ссылка Twitch'}" value="${chTwitch.channel}">
+                <button type="button" class="vkle-action-btn" data-action="applyTwitch">OK</button>
+              </div>
+              <div class="vkle-subrow">
+                <span>Режим</span>
+                <div class="vkle-seg">
+                  <button type="button" class="vkle-seg-btn ${chTwitch.mode === 'off' ? 'vkle-seg-active' : ''}" data-tw-mode="off">Выкл</button>
+                  <button type="button" class="vkle-seg-btn ${chTwitch.mode === 'merged' ? 'vkle-seg-active' : ''}" data-tw-mode="merged">Мульти</button>
+                  <button type="button" class="vkle-seg-btn ${chTwitch.mode === 'embed' ? 'vkle-seg-active' : ''}" data-tw-mode="embed">Вкладка</button>
+                </div>
+              </div>
+              <div class="vkle-tw-status"><span class="vkle-tw-dot ${twMeta.cls}"></span><span>${twMeta.text}</span></div>
+            </div>
+          ` : ''}
+
+          <div class="vkle-row">
             <span>Авто-сбор баллов</span>
             <button type="button" class="vkle-switch" data-key="autoClaimPoints" role="switch" aria-checked="${settings.autoClaimPoints}"></button>
           </div>
@@ -2206,8 +3190,63 @@
     menu.id = MENU_ID;
     renderSettingsMenuContent(menu);
 
+    menu.addEventListener('keydown', (e) => {
+      if (e.target.closest('.vkle-input')) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          const inp = e.target;
+          const chan = normalizeTwitchChannel(inp.value) || getSuggestedTwitchName();
+          if (chan) {
+            const prev = getChannelTwitch();
+            twitchViewOverride = null;
+            updateChannelTwitch({ channel: chan, mode: prev.mode === 'off' ? 'merged' : prev.mode });
+            syncTwitchChatUi();
+            renderSettingsMenuContent(menu);
+            positionSettingsMenu(menu, document.getElementById(PANEL_ID));
+          }
+          return;
+        }
+        if (e.key !== 'Escape') e.stopPropagation();
+      }
+    });
+
     menu.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (e.target.closest('.vkle-input')) return;
+      if (e.target.closest('[data-action="applyTwitch"]')) {
+        const inp = menu.querySelector('[data-input="twitchChannel"]');
+        const rawVal = inp ? inp.value.trim() : '';
+        const chan = normalizeTwitchChannel(rawVal) || (rawVal === '' ? getSuggestedTwitchName() : '');
+        if (chan) {
+          const prev = getChannelTwitch();
+          twitchViewOverride = null;
+          updateChannelTwitch({ channel: chan, mode: prev.mode === 'off' ? 'merged' : prev.mode });
+          syncTwitchChatUi();
+          renderSettingsMenuContent(menu);
+          positionSettingsMenu(menu, document.getElementById(PANEL_ID));
+        }
+        return;
+      }
+      const twModeBtn = e.target.closest('[data-tw-mode]');
+      if (twModeBtn) {
+        const mode = twModeBtn.dataset.twMode;
+        const inp = menu.querySelector('[data-input="twitchChannel"]');
+        const chan = normalizeTwitchChannel(inp?.value || '') || getChannelTwitch().channel || getSuggestedTwitchName();
+        twitchViewOverride = null;
+        if (mode === 'off') {
+          updateChannelTwitch({ channel: chan, mode: 'off' });
+        } else if (chan) {
+          updateChannelTwitch({ channel: chan, mode });
+        } else if (inp) {
+          inp.focus();
+          return;
+        }
+        syncTwitchChatUi();
+        renderSettingsMenuContent(menu);
+        positionSettingsMenu(menu, document.getElementById(PANEL_ID));
+        return;
+      }
       const sw = e.target.closest('.vkle-switch');
       if (sw) {
         if (sw.dataset.channelKey === 'compressor') {
@@ -2430,6 +3469,7 @@
     injectStyles();
     applyDocumentSettings();
     ensureChatObserver();
+    syncTwitchChatUi();
     tryAutoClaimPoints();
 
     const api = getPlayerApi();
