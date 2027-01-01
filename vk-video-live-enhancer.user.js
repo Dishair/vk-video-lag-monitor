@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.18
+// @version      6.19
 // @description  VK Video Live Enhancer: подключение чата Twitch (мультичат со шрифтом VK и эмоутами Twitch+7TV + вкладка embed с секундами ЧЧ:ММ:СС), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
@@ -52,9 +52,9 @@
         }
         .vkle-tw-ts {
           display: inline;
-          margin-right: 5px;
-          font-size: 0.92em;
-          color: #9a9aa6;
+          margin-right: 6px;
+          font-size: 0.86em;
+          color: #adadb8;
           font-variant-numeric: tabular-nums;
           user-select: none;
           white-space: nowrap;
@@ -62,15 +62,15 @@
         html.vkle-tw-font-on .chat-line__message,
         html.vkle-tw-font-on .seventv-message {
           font-size: var(--vkle-tw-font-size, 14px) !important;
-          line-height: 1.4 !important;
+          line-height: 1.43 !important;
         }
         html.vkle-tw-zebra-on .chat-line__message,
         html.vkle-tw-zebra-on .seventv-message {
-          border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+          border-bottom: 1px solid rgba(255, 255, 255, 0.06);
         }
         html.vkle-tw-zebra-on .chat-line__message:nth-child(even),
         html.vkle-tw-zebra-on .seventv-message:nth-child(even) {
-          background: rgba(255, 255, 255, 0.032);
+          background: rgba(255, 255, 255, 0.03);
         }
       `;
       (document.head || document.documentElement).appendChild(st);
@@ -891,12 +891,45 @@
       }
       .vklm-chat-ts {
         display: inline;
-        margin-right: 5px;
-        font-size: 0.92em;
-        color: var(--vkui--color_text_secondary, #9a9aa6);
+        margin-right: 6px;
+        font-size: 0.86em;
+        color: #adadb8;
         font-variant-numeric: tabular-nums;
         user-select: none;
         white-space: nowrap;
+      }
+
+      /* Единый стиль чата VK в духе Twitch (фон #18181b, шрифт Inter/Roobert, жирные ники, плотные строки) */
+      [data-test-id="chatContainer"] [class*="ChatBoxBase_root_"] {
+        background: #18181b !important;
+        font-family: Inter, Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif !important;
+        color: #efeff1 !important;
+      }
+      [data-test-id="chatContainer"] [data-test-id="ChatMessage:root"] {
+        padding: 5px 14px !important;
+        transition: background 0.1s ease;
+      }
+      [data-test-id="chatContainer"] [data-test-id="ChatMessage:root"]:hover {
+        background: rgba(255, 255, 255, 0.05) !important;
+      }
+      [data-test-id="chatContainer"] [data-test-id="ChatMessage:root"] [class*="ChatMessage_message_"] {
+        padding: 0 !important;
+      }
+      [data-test-id="chatContainer"] [data-test-id="ChatMessage:root"] [class*="ChatMessageAuthorPanel_name_"] {
+        font-weight: 700 !important;
+      }
+      [data-test-id="chatContainer"] [data-test-id="ChatMessage:root"] [class*="BlockRenderer_markup_"] {
+        color: #efeff1 !important;
+        font-weight: 400 !important;
+      }
+      [data-test-id="chatContainer"] [class*="ChatBoxBase_root_"]::-webkit-scrollbar,
+      #${TWITCH_OVERLAY_ID} .vkle-mc-list::-webkit-scrollbar {
+        width: 6px;
+      }
+      [data-test-id="chatContainer"] [class*="ChatBoxBase_root_"]::-webkit-scrollbar-thumb,
+      #${TWITCH_OVERLAY_ID} .vkle-mc-list::-webkit-scrollbar-thumb {
+        background: rgba(255, 255, 255, 0.18);
+        border-radius: 3px;
       }
 
       /* Оверрайд размера шрифта чата (перекрывает встроенное меню 12/13/15/17/20 сайта) */
@@ -910,11 +943,11 @@
       html.vklm-custom-font [data-test-id="ChatMessage:root"] [class*="ChatMessage_newMemberTitle_"],
       html.vklm-custom-font [data-test-id="chatContainer"] [class*="ChatSystemMessage_root_"] {
         font-size: var(--vklm-chat-font-size, 14px) !important;
-        line-height: 1.4 !important;
+        line-height: 1.43 !important;
       }
       html.vklm-custom-font [data-test-id="ChatMessage:root"] .vklm-chat-ts {
-        font-size: 0.92em !important;
-        line-height: 1.4 !important;
+        font-size: 0.86em !important;
+        line-height: 1.43 !important;
       }
 
       /* Гранулярный фильтр шума в чате */
@@ -934,13 +967,13 @@
 
       /* «Зебра» + тонкий разделитель сообщений чата */
       html.vklm-chat-zebra [data-test-id="chatContainer"] [class*="ChatBoxBase_root_"] > div > div:has([data-test-id="ChatMessage:root"]) {
-        border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
       }
       html.vklm-chat-zebra [data-test-id="chatContainer"] [class*="ChatBoxBase_root_"] > div > div:nth-child(even) [data-test-id="ChatMessage:root"] {
-        background: rgba(255, 255, 255, 0.032);
+        background: rgba(255, 255, 255, 0.03);
       }
 
-      /* Интеграция чата Twitch (Мультичат + Вкладка Embed) */
+      /* Интеграция чата Twitch (единый стиль Twitch + свой акцентный цвет на каждую вкладку) */
       [data-test-id="chatContainer"].vkle-has-twitch {
         position: relative !important;
       }
@@ -955,19 +988,29 @@
         top: 0;
         left: 0;
         right: 0;
-        height: 28px;
+        height: 30px;
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 6px;
         padding: 0 8px;
-        background: var(--vkui--color_background_secondary, #1a1b1f);
-        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-        font: 11px/1 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
-        color: #ddd;
+        background: #18181b;
+        border-bottom: 2px solid #9146ff;
+        font: 11px/1 Inter, Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif;
+        color: #adadb8;
         pointer-events: auto;
         box-sizing: border-box;
         z-index: 3;
+        transition: border-color 0.15s ease;
+      }
+      #${TWITCH_OVERLAY_ID}[data-active-view="embed"] .vkle-chat-bar {
+        border-bottom-color: #9146ff;
+      }
+      #${TWITCH_OVERLAY_ID}[data-active-view="merged"] .vkle-chat-bar {
+        border-bottom-color: #00b894;
+      }
+      #${TWITCH_OVERLAY_ID}[data-active-view="vk"] .vkle-chat-bar {
+        border-bottom-color: #2d81e0;
       }
       #${TWITCH_OVERLAY_ID} .vkle-chat-tabs {
         display: inline-flex;
@@ -977,20 +1020,26 @@
       #${TWITCH_OVERLAY_ID} .vkle-chat-tab {
         border: none;
         background: transparent;
-        color: rgba(255, 255, 255, 0.62);
-        font: 11px/1 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
-        padding: 4px 7px;
+        color: #adadb8;
+        font: 11px/1 Inter, Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif;
+        padding: 4px 8px;
         border-radius: 5px;
         cursor: pointer;
+        transition: background 0.12s ease, color 0.12s ease;
       }
       #${TWITCH_OVERLAY_ID} .vkle-chat-tab:hover {
-        color: #fff;
+        color: #efeff1;
         background: rgba(255, 255, 255, 0.08);
       }
       #${TWITCH_OVERLAY_ID} .vkle-chat-tab.active {
-        background: #9146ff;
         color: #fff;
         font-weight: 600;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-chat-tab[data-view="embed"].active {
+        background: #9146ff;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-chat-tab[data-view="merged"].active {
+        background: #00a383;
       }
       #${TWITCH_OVERLAY_ID} .vkle-chat-tab[data-view="vk"].active {
         background: #2d81e0;
@@ -1000,7 +1049,7 @@
         align-items: center;
         gap: 5px;
         min-width: 0;
-        color: rgba(255, 255, 255, 0.62);
+        color: #adadb8;
       }
       #${TWITCH_OVERLAY_ID} .vkle-bar-chan {
         overflow: hidden;
@@ -1022,7 +1071,7 @@
         position: absolute;
         left: 0;
         right: 0;
-        background: var(--vkui--color_background_content, #141416);
+        background: #18181b;
         pointer-events: auto;
         display: flex;
         flex-direction: column;
@@ -1033,29 +1082,33 @@
         overflow-y: auto;
         overflow-x: hidden;
         padding: 4px 0;
-        font-family: inherit;
-        font-size: inherit;
-        line-height: 1.4;
-        color: var(--vkui--color_text_primary, #e1e3e6);
+        font-family: Inter, Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif;
+        font-size: 13px;
+        line-height: 1.43;
+        color: #efeff1;
         word-break: break-word;
       }
       html.vklm-custom-font #${TWITCH_OVERLAY_ID} .vkle-mc-list {
         font-size: var(--vklm-chat-font-size, 14px) !important;
-        line-height: 1.4 !important;
+        line-height: 1.43 !important;
       }
       #${TWITCH_OVERLAY_ID} .vkle-mc-row {
-        padding: 7px 9px;
+        padding: 5px 14px;
+        transition: background 0.1s ease;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-row:hover {
+        background: rgba(255, 255, 255, 0.05) !important;
       }
       html.vklm-chat-zebra #${TWITCH_OVERLAY_ID} .vkle-mc-row {
-        border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
       }
       html.vklm-chat-zebra #${TWITCH_OVERLAY_ID} .vkle-mc-row:nth-child(even) {
-        background: rgba(255, 255, 255, 0.032);
+        background: rgba(255, 255, 255, 0.03);
       }
       #${TWITCH_OVERLAY_ID} .vkle-mc-row.vkle-mc-sys {
         font-size: 11px;
-        color: rgba(255, 255, 255, 0.48);
-        padding: 4px 10px;
+        color: #adadb8;
+        padding: 4px 14px;
       }
       #${TWITCH_OVERLAY_ID} .vkle-mc-row.vkle-mc-action .vkle-mc-body {
         font-style: italic;
@@ -1085,8 +1138,12 @@
       #${TWITCH_OVERLAY_ID} .vkle-tw-badge.b-vip { background: #e005b9; }
       #${TWITCH_OVERLAY_ID} .vkle-tw-badge.b-sub { background: #772ce8; }
       #${TWITCH_OVERLAY_ID} .vkle-mc-author {
-        font-weight: 500;
+        font-weight: 700;
         margin-right: 4px;
+      }
+      #${TWITCH_OVERLAY_ID} .vkle-mc-body {
+        color: #efeff1;
+        font-weight: 400;
       }
       #${TWITCH_OVERLAY_ID} .vkle-mc-author [class*="ChatBadge_root_"] {
         display: inline-flex;
@@ -1105,8 +1162,8 @@
         bottom: 10px;
         transform: translateX(-50%);
         border: 1px solid rgba(255, 255, 255, 0.18);
-        background: rgba(24, 24, 28, 0.92);
-        color: #fff;
+        background: rgba(24, 24, 27, 0.94);
+        color: #efeff1;
         font-size: 11px;
         padding: 5px 11px;
         border-radius: 14px;
@@ -1119,7 +1176,7 @@
       }
       #${TWITCH_OVERLAY_ID} .vkle-embed-wrap {
         position: absolute;
-        top: 28px;
+        top: 30px;
         left: 0;
         right: 0;
         bottom: 0;
@@ -1850,25 +1907,6 @@
     }
   });
 
-  function syncMultichatFontFromVk(overlay, chatContainer) {
-    const mcList = overlay?.querySelector('.vkle-mc-list');
-    if (!mcList || !chatContainer) return;
-    const sample = chatContainer.querySelector('[data-role="markup"]') ||
-      chatContainer.querySelector('[class*="ChatBoxBase_root_"]') ||
-      chatContainer;
-    try {
-      const cs = getComputedStyle(sample);
-      if (cs.fontFamily) mcList.style.fontFamily = cs.fontFamily;
-      if (cs.fontWeight) mcList.style.fontWeight = cs.fontWeight;
-      if (cs.letterSpacing) mcList.style.letterSpacing = cs.letterSpacing;
-      if (!settings.customFontEnabled && cs.fontSize) {
-        mcList.style.fontSize = cs.fontSize;
-      } else {
-        mcList.style.fontSize = '';
-      }
-    } catch (e) {}
-  }
-
   function layoutMultichatOverlay(overlay, chatContainer) {
     const mcWrap = overlay.querySelector('.vkle-multichat-wrap');
     if (!mcWrap || !chatContainer) return;
@@ -1876,15 +1914,14 @@
     const cRect = chatContainer.getBoundingClientRect();
     if (box && cRect.height > 80) {
       const bRect = box.getBoundingClientRect();
-      const topPx = Math.max(28, Math.round(bRect.top - cRect.top));
+      const topPx = Math.max(30, Math.round(bRect.top - cRect.top));
       const bottomPx = Math.max(0, Math.round(cRect.bottom - bRect.bottom));
       mcWrap.style.top = `${topPx}px`;
       mcWrap.style.bottom = `${bottomPx}px`;
     } else {
-      mcWrap.style.top = '28px';
+      mcWrap.style.top = '30px';
       mcWrap.style.bottom = '96px';
     }
-    syncMultichatFontFromVk(overlay, chatContainer);
   }
 
   function syncTwitchChatUi() {
@@ -1967,6 +2004,7 @@
     }
 
     const activeView = twitchViewOverride === 'vk' ? 'vk' : cfg.mode;
+    overlay.dataset.activeView = activeView;
     for (const tab of overlay.querySelectorAll('.vkle-chat-tab')) {
       tab.classList.toggle('active', tab.dataset.view === activeView);
     }
