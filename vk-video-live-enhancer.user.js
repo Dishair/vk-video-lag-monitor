@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.19
+// @version      6.20
 // @description  VK Video Live Enhancer: подключение чата Twitch (мультичат со шрифтом VK и эмоутами Twitch+7TV + вкладка embed с секундами ЧЧ:ММ:СС), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
@@ -2885,11 +2885,10 @@
     try {
       if (api && api.actions && api.actions.switchToActiveLive) {
         api.actions.switchToActiveLive();
-        // Если стрим уже был на position=0 (atLiveEdge), switchToActiveLive() иногда
-        // ничего не делает в desiredState.seekState — при ручном клике проверяем через
-        // 150 мс и при необходимости напрямую дёргаем engine.seekLive(0) для реального
-        // обновления MPD-манифеста с первой попытки.
-        if (isManual && api.engine && typeof api.engine.seekLive === 'function') {
+        // Если стрим уже был на position=0 (atLiveEdge), switchToActiveLive() часто
+        // ничего не делает в desiredState.seekState — проверяем через 200 мс (и для ручного,
+        // и для авторелоада) и напрямую дёргаем engine.seekLive(0) для реального обновления MPD.
+        if (api.engine && typeof api.engine.seekLive === 'function') {
           setTimeout(() => {
             try {
               const stillSame = video && prevTime !== null && !video.seeking && Math.abs(video.currentTime - prevTime) < 0.8;
@@ -2898,7 +2897,24 @@
                 if (res && typeof res.catch === 'function') res.catch(() => {});
               }
             } catch (e) {}
-          }, 150);
+          }, 200);
+        }
+        // Страховка на случай, если и switchToActiveLive, и seekLive(0) не сдвинули playhead,
+        // а в video.seekable реально есть свежий край лайва впереди (> 6 с).
+        if (video) {
+          setTimeout(() => {
+            try {
+              if (!video.isConnected || video.paused || video.seeking) return;
+              if (video.seekable && video.seekable.length) {
+                const sEnd = video.seekable.end(video.seekable.length - 1);
+                const behind = sEnd - video.currentTime;
+                const curLag = getLag(getPlayerApi(), video);
+                if (behind > 6 && typeof curLag === 'number' && curLag > effectiveReloadThresholdS) {
+                  video.currentTime = Math.max(0, sEnd - 1.5);
+                }
+              }
+            } catch (e) {}
+          }, 1500);
         }
         return;
       }
@@ -2948,10 +2964,10 @@
     const pausedOrDvr = video.paused || video.ended || isUserInDvr(api);
 
     // 1) Авторелоад (независимый переключатель).
-    // Не релоадим, если буфер впереди сам маленький (< цели + 1.5 с): значит задержка
-    // на стороне сервера/CDN (голодание буфера), и ресинк её не уменьшит, а только порвёт эфир.
-    const hasStaleBufferToSkip = bufAhead === null || bufAhead > Math.max(4, currentTargetOffsetMs / 1000 + 1.5);
-    if (!settings.autoReload || pausedOrDvr || !hasStaleBufferToSkip) {
+    // Не блокируем по bufAhead: у лайв-плеера VK буфер вперёд ограничен ~2-5 с даже
+    // когда стрим отстал на 18+ с. От бесконечных релоадов на каналах с высокой
+    // базовой задержкой защищает адаптивный порог (consecutiveHighReloads >= 2).
+    if (!settings.autoReload || pausedOrDvr || navigator.onLine === false) {
       highLagStreak = 0;
     } else if (typeof lag === 'number' && lag > effectiveReloadThresholdS && lag < LAG_SANITY_MAX) {
       highLagStreak++;
@@ -2989,11 +3005,13 @@
 
     // Анти-фриз замедление до 0.90x при критически малом буфере (с гистерезисом):
     // при цели 4.0 с включается ниже 1.8 с и отпускает на >= 2.4 с; при низких целях
-    // адаптируется как 55% от цели, чтобы не конфликтовать с целевым буфером.
+    // адаптируется как 55% от цели. Выключаем при лаге выше порога релоада, чтобы
+    // замедление не накручивало уже большой лаг ещё сильнее.
     const targetSec = currentTargetOffsetMs / 1000;
     const stutterEngageS = Math.min(1.8, Math.max(0.9, targetSec * 0.55));
     const stutterReleaseS = Math.min(targetSec, stutterEngageS + 0.6);
-    if (settings.antiStutterSlowdown && bufAhead !== null && now - lastReloadAt > 3000) {
+    const lagTooHighForSlowdown = typeof lag === 'number' && lag > effectiveReloadThresholdS;
+    if (settings.antiStutterSlowdown && !lagTooHighForSlowdown && bufAhead !== null && now - lastReloadAt > 3000) {
       if (!antiStutterActive && bufAhead < stutterEngageS) {
         antiStutterActive = true;
       } else if (antiStutterActive && bufAhead >= stutterReleaseS) {
