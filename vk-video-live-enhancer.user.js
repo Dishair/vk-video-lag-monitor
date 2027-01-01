@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.21
-// @description  VK Video Live Enhancer: подключение чата Twitch (единый ввод и ответы в мультичате для Оба/Twitch/VK + вкладка embed без белой вспышки с ЧЧ:ММ:СС), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
+// @version      6.22
+// @description  VK Video Live Enhancer: подключение чата Twitch (единый ввод и ответы в мультичате для Twitch/VK + вкладка embed без белой вспышки с ЧЧ:ММ:СС), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
 // @match        https://www.twitch.tv/embed/*/chat*
@@ -1755,9 +1755,6 @@
       #${TWITCH_OVERLAY_ID} .vkle-mc-input::placeholder {
         color: #848494;
       }
-      #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="both"] .vkle-mc-input:focus {
-        border-color: #1e8246;
-      }
       #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="twitch"] .vkle-mc-input:focus {
         border-color: #9146ff;
       }
@@ -1778,12 +1775,6 @@
         align-items: center;
         justify-content: center;
         transition: background 0.14s ease, opacity 0.14s ease;
-      }
-      #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="both"] .vkle-mc-send-btn {
-        background: #156534;
-      }
-      #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="both"] .vkle-mc-send-btn:hover:not(:disabled) {
-        background: #1b7a40;
       }
       #${TWITCH_OVERLAY_ID} .vkle-mc-composer[data-target="twitch"] .vkle-mc-send-btn {
         background: #9146ff;
@@ -1832,9 +1823,6 @@
       #${TWITCH_OVERLAY_ID} .vkle-mc-target-btn.active {
         color: #fff;
         font-weight: 600;
-      }
-      #${TWITCH_OVERLAY_ID} .vkle-mc-target-btn[data-target="both"].active {
-        background: #156534;
       }
       #${TWITCH_OVERLAY_ID} .vkle-mc-target-btn[data-target="twitch"].active {
         background: #9146ff;
@@ -2130,7 +2118,7 @@
   const seenVkMcIds = new Set();
 
   // Состояние единого ввода и ответов в мультичате.
-  let mcSendTarget = 'both'; // 'both' | 'twitch' | 'vk'
+  let mcSendTarget = 'twitch'; // 'twitch' | 'vk'
   let mcTargetBeforeReply = null;
   let mcReplyState = null; // null | { platform: 'twitch' | 'vk', msgId, author, login, preview }
   let mcSending = false;
@@ -2753,9 +2741,7 @@
     const input = composer.querySelector('.vkle-mc-input');
     const cfg = getChannelTwitch();
     if (input) {
-      if (mcSendTarget === 'both') {
-        input.placeholder = `Написать в оба чата (#${cfg.channel} + VK)...`;
-      } else if (mcSendTarget === 'twitch') {
+      if (mcSendTarget === 'twitch') {
         input.placeholder = twitchEmbedAuth.loggedIn === false
           ? 'Войдите в Twitch во вкладке Twitch'
           : `Написать в Twitch #${cfg.channel}...`;
@@ -3023,25 +3009,16 @@
     showMultichatNotice('');
     updateMultichatComposerUi();
 
-    const tasks = [];
-    if (target === 'both' || target === 'twitch') {
-      tasks.push(sendToTwitchBridge(cfg.channel, text, replySnapshot).then((res) => ({ platform: 'Twitch', ...res })));
-    }
-    if (target === 'both' || target === 'vk') {
-      tasks.push(sendToVkChat(text, replySnapshot).then((res) => ({ platform: 'VK', ...res })));
-    }
+    const res = target === 'vk'
+      ? await sendToVkChat(text, replySnapshot)
+      : await sendToTwitchBridge(cfg.channel, text, replySnapshot);
 
-    const results = await Promise.all(tasks);
     mcSending = false;
     updateMultichatComposerUi();
 
-    const errors = results.filter((r) => !r.ok);
-    const anyOk = results.some((r) => r.ok);
-
-    if (errors.length) {
-      const msg = errors.map((e) => (errors.length > 1 || target === 'both' ? `${e.platform}: ${e.error}` : e.error)).join(' · ');
-      showMultichatNotice(msg, false);
-      if (!anyOk && !input.value) {
+    if (!res.ok) {
+      showMultichatNotice(res.error || 'Не удалось отправить сообщение', false);
+      if (!input.value) {
         input.value = text;
         input.style.height = 'auto';
         input.style.height = `${Math.min(76, input.scrollHeight)}px`;
@@ -3155,20 +3132,19 @@
             <div class="vkle-mc-list"></div>
             <button type="button" class="vkle-mc-pause-btn">↓ Новые сообщения</button>
           </div>
-          <div class="vkle-mc-composer" data-target="both">
+          <div class="vkle-mc-composer" data-target="twitch">
             <div class="vkle-mc-reply-bar">
               <span class="vkle-mc-reply-text"></span>
               <button type="button" class="vkle-mc-reply-close" title="Отменить ответ" aria-label="Отменить ответ">×</button>
             </div>
             <div class="vkle-mc-notice"></div>
             <div class="vkle-mc-input-row">
-              <textarea class="vkle-mc-input" rows="1" maxlength="500" placeholder="Написать в оба чата..."></textarea>
+              <textarea class="vkle-mc-input" rows="1" maxlength="500" placeholder="Написать в Twitch..."></textarea>
               <button type="button" class="vkle-mc-send-btn" title="Отправить (Enter)" aria-label="Отправить">${SEND_ICON_SVG}</button>
             </div>
             <div class="vkle-mc-footer">
               <div class="vkle-mc-targets">
-                <button type="button" class="vkle-mc-target-btn active" data-target="both">Оба</button>
-                <button type="button" class="vkle-mc-target-btn" data-target="twitch">Twitch</button>
+                <button type="button" class="vkle-mc-target-btn active" data-target="twitch">Twitch</button>
                 <button type="button" class="vkle-mc-target-btn" data-target="vk">VK</button>
               </div>
               <span class="vkle-mc-auth"></span>
@@ -3234,7 +3210,7 @@
         const targetBtn = e.target.closest('.vkle-mc-target-btn');
         if (targetBtn) {
           const nextTarget = targetBtn.dataset.target;
-          if (nextTarget === 'both' || nextTarget === 'twitch' || nextTarget === 'vk') {
+          if (nextTarget === 'twitch' || nextTarget === 'vk') {
             mcSendTarget = nextTarget;
             mcTargetBeforeReply = null;
             updateMultichatComposerUi();
