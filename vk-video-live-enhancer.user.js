@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.16
+// @version      6.17
 // @description  VK Video Live Enhancer: подключение чата Twitch (мультичат со шрифтом VK и эмоутами Twitch+7TV + вкладка embed с секундами ЧЧ:ММ:СС), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
@@ -1917,9 +1917,9 @@
       overlay.innerHTML = `
         <div class="vkle-chat-bar">
           <div class="vkle-chat-tabs">
-            <button type="button" class="vkle-chat-tab" data-view="vk">VK</button>
-            <button type="button" class="vkle-chat-tab" data-view="merged">Мульти</button>
             <button type="button" class="vkle-chat-tab" data-view="embed">Twitch</button>
+            <button type="button" class="vkle-chat-tab" data-view="merged">Мульти</button>
+            <button type="button" class="vkle-chat-tab" data-view="vk">VK</button>
           </div>
           <span class="vkle-bar-meta">
             <span class="vkle-tw-dot"></span>
@@ -3088,7 +3088,7 @@
     player: true,
     audio: false,
     chat: true,
-    twitch: false,
+    twitch: true,
     noise: false,
   };
 
@@ -3281,9 +3281,9 @@
               <div class="vkle-subrow">
                 <span>Режим</span>
                 <div class="vkle-seg">
-                  <button type="button" class="vkle-seg-btn ${chTwitch.mode === 'off' ? 'vkle-seg-active' : ''}" data-tw-mode="off">Выкл</button>
-                  <button type="button" class="vkle-seg-btn ${chTwitch.mode === 'merged' ? 'vkle-seg-active' : ''}" data-tw-mode="merged">Мульти</button>
                   <button type="button" class="vkle-seg-btn ${chTwitch.mode === 'embed' ? 'vkle-seg-active' : ''}" data-tw-mode="embed">Вкладка</button>
+                  <button type="button" class="vkle-seg-btn ${chTwitch.mode === 'merged' ? 'vkle-seg-active' : ''}" data-tw-mode="merged">Мульти</button>
+                  <button type="button" class="vkle-seg-btn ${chTwitch.mode === 'off' ? 'vkle-seg-active' : ''}" data-tw-mode="off">Выкл</button>
                 </div>
               </div>
               <div class="vkle-tw-status"><span class="vkle-tw-dot ${twMeta.cls}"></span><span>${twMeta.text}</span></div>
@@ -3410,7 +3410,7 @@
           if (chan) {
             const prev = getChannelTwitch();
             twitchViewOverride = null;
-            updateChannelTwitch({ channel: chan, mode: prev.mode === 'off' ? 'merged' : prev.mode });
+            updateChannelTwitch({ channel: chan, mode: prev.mode === 'off' ? 'embed' : prev.mode });
             syncTwitchChatUi();
             renderSettingsMenuContent(menu);
             positionSettingsMenu(menu, document.getElementById(PANEL_ID));
@@ -3431,7 +3431,7 @@
         if (chan) {
           const prev = getChannelTwitch();
           twitchViewOverride = null;
-          updateChannelTwitch({ channel: chan, mode: prev.mode === 'off' ? 'merged' : prev.mode });
+          updateChannelTwitch({ channel: chan, mode: prev.mode === 'off' ? 'embed' : prev.mode });
           syncTwitchChatUi();
           renderSettingsMenuContent(menu);
           positionSettingsMenu(menu, document.getElementById(PANEL_ID));
