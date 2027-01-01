@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.17
+// @version      6.18
 // @description  VK Video Live Enhancer: подключение чата Twitch (мультичат со шрифтом VK и эмоутами Twitch+7TV + вкладка embed с секундами ЧЧ:ММ:СС), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
@@ -227,7 +227,7 @@
   ];
   const VALID_QUALITY_VALUES = new Set(QUALITY_OPTIONS.map((o) => o.value));
 
-  const SETTINGS_SCHEMA_VERSION = 8;
+  const SETTINGS_SCHEMA_VERSION = 9;
   const DEFAULT_SETTINGS = {
     schemaVersion: SETTINGS_SCHEMA_VERSION,
     lowLatency: true,
@@ -247,7 +247,7 @@
     hideNoiseMaster: true,
     hideWelcome: true,
     hideNewMember: true,
-    hidePinned: false,
+    hidePinned: true,
     hideMarkedHeader: false,
   };
 
@@ -284,7 +284,9 @@
           if (typeof parsed.hideNoiseMaster === 'boolean') out.hideNoiseMaster = parsed.hideNoiseMaster;
           if (typeof parsed.hideWelcome === 'boolean') out.hideWelcome = parsed.hideWelcome;
           if (typeof parsed.hideNewMember === 'boolean') out.hideNewMember = parsed.hideNewMember;
-          if (typeof parsed.hidePinned === 'boolean') out.hidePinned = parsed.hidePinned;
+          if (typeof parsed.hidePinned === 'boolean') {
+            out.hidePinned = schema < 9 && parsed.hidePinned === false ? true : parsed.hidePinned;
+          }
           if (typeof parsed.hideMarkedHeader === 'boolean') out.hideMarkedHeader = parsed.hideMarkedHeader;
         } else if (parsed.hideChatNoise === true) {
           // Миграция с общего hideChatNoise (v6.7–6.8): если был включён, сохраняем все 3 пункта
