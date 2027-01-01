@@ -1,16 +1,161 @@
 // ==UserScript==
 // @name         VK Video Live Enhancer
 // @namespace    https://tampermonkey.net/
-// @version      6.15
-// @description  VK Video Live Enhancer: подключение чата Twitch (мультичат с эмоутами Twitch+7TV и вкладка embed), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
+// @version      6.16
+// @description  VK Video Live Enhancer: подключение чата Twitch (мультичат со шрифтом VK и эмоутами Twitch+7TV + вкладка embed с секундами ЧЧ:ММ:СС), Low Latency, антилаг + анти-фриз 0.9x, авто-смена CDN, авторелоад, выбор качества, звук канала, авто-сбор баллов, таймстампы ЧЧ:ММ:СС, шрифт 14 px, зебра и фильтр шума на live.vkvideo.ru
 // @author       you
 // @match        https://live.vkvideo.ru/*
+// @match        https://www.twitch.tv/embed/*/chat*
 // @run-at       document-idle
 // @grant        none
 // ==/UserScript==
 
 (function () {
   'use strict';
+
+  // --- Режим внутри встроенного iframe чата Twitch (только когда открыт внутри VK Video Live) ---
+  if (location.hostname === 'www.twitch.tv') {
+    if (window.self === window.top) return;
+
+    const EMBED_STYLE_ID = 'vkle-tw-embed-style';
+    const embedState = {
+      chatTimestamps: true,
+      customFontEnabled: true,
+      chatFontSize: 14,
+      chatZebra: true,
+    };
+
+    function formatTs(d) {
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+    }
+
+    function applyEmbedSettings() {
+      const root = document.documentElement;
+      root.classList.toggle('vkle-tw-ts-on', !!embedState.chatTimestamps);
+      root.classList.toggle('vkle-tw-font-on', !!embedState.customFontEnabled);
+      root.classList.toggle('vkle-tw-zebra-on', !!embedState.chatZebra);
+      root.style.setProperty('--vkle-tw-font-size', `${embedState.chatFontSize}px`);
+    }
+
+    function injectEmbedStyles() {
+      if (document.getElementById(EMBED_STYLE_ID)) return;
+      const st = document.createElement('style');
+      st.id = EMBED_STYLE_ID;
+      st.textContent = `
+        html.vkle-tw-ts-on .chat-line__timestamp,
+        html.vkle-tw-ts-on [data-a-target="chat-timestamp"],
+        html.vkle-tw-ts-on .seventv-chat-message-timestamp {
+          display: none !important;
+        }
+        html:not(.vkle-tw-ts-on) .vkle-tw-ts {
+          display: none !important;
+        }
+        .vkle-tw-ts {
+          display: inline;
+          margin-right: 5px;
+          font-size: 0.92em;
+          color: #9a9aa6;
+          font-variant-numeric: tabular-nums;
+          user-select: none;
+          white-space: nowrap;
+        }
+        html.vkle-tw-font-on .chat-line__message,
+        html.vkle-tw-font-on .seventv-message {
+          font-size: var(--vkle-tw-font-size, 14px) !important;
+          line-height: 1.4 !important;
+        }
+        html.vkle-tw-zebra-on .chat-line__message,
+        html.vkle-tw-zebra-on .seventv-message {
+          border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+        }
+        html.vkle-tw-zebra-on .chat-line__message:nth-child(even),
+        html.vkle-tw-zebra-on .seventv-message:nth-child(even) {
+          background: rgba(255, 255, 255, 0.032);
+        }
+      `;
+      (document.head || document.documentElement).appendChild(st);
+    }
+
+    function stampTwitchEmbedMsg(msgEl) {
+      if (!msgEl || msgEl.nodeType !== 1 || msgEl.querySelector('.vkle-tw-ts')) return;
+      const now = new Date();
+      let tsText = formatTs(now);
+
+      // Если у сообщения уже есть родной таймстамп Twitch/7TV (ЧЧ:ММ) из другой минуты,
+      // не заменяем его текущей минутой — дописываем :00 к его ЧЧ:ММ.
+      const nativeTs = msgEl.querySelector('.chat-line__timestamp, [data-a-target="chat-timestamp"], .seventv-chat-message-timestamp');
+      if (nativeTs) {
+        const raw = (nativeTs.textContent || '').trim();
+        const m = raw.match(/(\d{1,2}):(\d{2})/);
+        if (m) {
+          const hhmm = `${m[1].padStart(2, '0')}:${m[2]}`;
+          if (hhmm !== tsText.slice(0, 5)) tsText = `${hhmm}:00`;
+        }
+      }
+
+      const span = document.createElement('span');
+      span.className = 'vkle-tw-ts';
+      span.textContent = tsText;
+
+      if (nativeTs && nativeTs.parentNode) {
+        nativeTs.parentNode.insertBefore(span, nativeTs);
+        return;
+      }
+      const anchor = msgEl.querySelector(
+        '.chat-line__username-container, .seventv-chat-user, .chat-line__message--badges, [data-a-target="chat-message-username"]'
+      );
+      if (anchor && anchor.parentNode) {
+        anchor.parentNode.insertBefore(span, anchor);
+        return;
+      }
+      const container = msgEl.querySelector('.chat-line__no-background, .chat-line__message-container, .seventv-chat-message-body') || msgEl;
+      container.insertBefore(span, container.firstChild);
+    }
+
+    function scanEmbedMessages(root) {
+      if (!root || !root.querySelectorAll) return;
+      for (const el of root.querySelectorAll('.chat-line__message, [data-a-target="chat-line-message"], .seventv-message')) {
+        stampTwitchEmbedMsg(el);
+      }
+    }
+
+    window.addEventListener('message', (e) => {
+      if (e.origin !== 'https://live.vkvideo.ru') return;
+      const d = e.data;
+      if (!d || d.type !== 'vkle:embed-settings') return;
+      if (typeof d.chatTimestamps === 'boolean') embedState.chatTimestamps = d.chatTimestamps;
+      if (typeof d.customFontEnabled === 'boolean') embedState.customFontEnabled = d.customFontEnabled;
+      if (typeof d.chatFontSize === 'number') embedState.chatFontSize = d.chatFontSize;
+      if (typeof d.chatZebra === 'boolean') embedState.chatZebra = d.chatZebra;
+      applyEmbedSettings();
+    });
+
+    injectEmbedStyles();
+    applyEmbedSettings();
+    scanEmbedMessages(document);
+
+    const obs = new MutationObserver((muts) => {
+      for (const m of muts) {
+        for (const node of m.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          if (node.classList && node.classList.contains('vkle-tw-ts')) continue;
+          if (node.matches && node.matches('.chat-line__message, [data-a-target="chat-line-message"], .seventv-message')) {
+            stampTwitchEmbedMsg(node);
+          } else {
+            const p = node.closest ? node.closest('.chat-line__message, [data-a-target="chat-line-message"], .seventv-message') : null;
+            if (p) stampTwitchEmbedMsg(p);
+            else scanEmbedMessages(node);
+          }
+        }
+      }
+    });
+    obs.observe(document.documentElement, { childList: true, subtree: true });
+
+    try {
+      window.parent.postMessage({ type: 'vkle:embed-ready' }, 'https://live.vkvideo.ru');
+    } catch (e) {}
+    return;
+  }
 
   const PANEL_ID = 'vk-lag-monitor-badge';
   const MENU_ID = 'vk-live-enhancer-menu';
@@ -886,14 +1031,18 @@
         overflow-y: auto;
         overflow-x: hidden;
         padding: 4px 0;
-        font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
-        font-size: var(--vklm-chat-font-size, 14px);
+        font-family: inherit;
+        font-size: inherit;
         line-height: 1.4;
         color: var(--vkui--color_text_primary, #e1e3e6);
         word-break: break-word;
       }
+      html.vklm-custom-font #${TWITCH_OVERLAY_ID} .vkle-mc-list {
+        font-size: var(--vklm-chat-font-size, 14px) !important;
+        line-height: 1.4 !important;
+      }
       #${TWITCH_OVERLAY_ID} .vkle-mc-row {
-        padding: 5px 10px;
+        padding: 7px 9px;
       }
       html.vklm-chat-zebra #${TWITCH_OVERLAY_ID} .vkle-mc-row {
         border-bottom: 1px solid rgba(255, 255, 255, 0.055);
@@ -934,7 +1083,7 @@
       #${TWITCH_OVERLAY_ID} .vkle-tw-badge.b-vip { background: #e005b9; }
       #${TWITCH_OVERLAY_ID} .vkle-tw-badge.b-sub { background: #772ce8; }
       #${TWITCH_OVERLAY_ID} .vkle-mc-author {
-        font-weight: 600;
+        font-weight: 500;
         margin-right: 4px;
       }
       #${TWITCH_OVERLAY_ID} .vkle-mc-author [class*="ChatBadge_root_"] {
@@ -1679,6 +1828,45 @@
     seenVkMcIds.clear();
   }
 
+  function pushSettingsToTwitchEmbed() {
+    const iframe = document.querySelector(`#${TWITCH_OVERLAY_ID} .vkle-embed-iframe`);
+    if (!iframe || !iframe.contentWindow) return;
+    try {
+      iframe.contentWindow.postMessage({
+        type: 'vkle:embed-settings',
+        chatTimestamps: !!settings.chatTimestamps,
+        customFontEnabled: !!settings.customFontEnabled,
+        chatFontSize: settings.chatFontSize,
+        chatZebra: !!settings.chatZebra,
+      }, 'https://www.twitch.tv');
+    } catch (e) {}
+  }
+
+  window.addEventListener('message', (e) => {
+    if (e.origin === 'https://www.twitch.tv' && e.data?.type === 'vkle:embed-ready') {
+      pushSettingsToTwitchEmbed();
+    }
+  });
+
+  function syncMultichatFontFromVk(overlay, chatContainer) {
+    const mcList = overlay?.querySelector('.vkle-mc-list');
+    if (!mcList || !chatContainer) return;
+    const sample = chatContainer.querySelector('[data-role="markup"]') ||
+      chatContainer.querySelector('[class*="ChatBoxBase_root_"]') ||
+      chatContainer;
+    try {
+      const cs = getComputedStyle(sample);
+      if (cs.fontFamily) mcList.style.fontFamily = cs.fontFamily;
+      if (cs.fontWeight) mcList.style.fontWeight = cs.fontWeight;
+      if (cs.letterSpacing) mcList.style.letterSpacing = cs.letterSpacing;
+      if (!settings.customFontEnabled && cs.fontSize) {
+        mcList.style.fontSize = cs.fontSize;
+      } else {
+        mcList.style.fontSize = '';
+      }
+    } catch (e) {}
+  }
+
   function layoutMultichatOverlay(overlay, chatContainer) {
     const mcWrap = overlay.querySelector('.vkle-multichat-wrap');
     if (!mcWrap || !chatContainer) return;
@@ -1694,6 +1882,7 @@
       mcWrap.style.top = '28px';
       mcWrap.style.bottom = '96px';
     }
+    syncMultichatFontFromVk(overlay, chatContainer);
   }
 
   function syncTwitchChatUi() {
@@ -1807,7 +1996,10 @@
         iframe.dataset.src = targetSrc;
         iframe.src = targetSrc;
         iframe.setAttribute('allow', 'clipboard-write');
+        iframe.addEventListener('load', pushSettingsToTwitchEmbed);
         embedWrap.appendChild(iframe);
+      } else {
+        pushSettingsToTwitchEmbed();
       }
     } else {
       // Временный просмотр чистого VK-чата (вкладка VK на панели быстрого переключения)
@@ -3192,6 +3384,7 @@
     }
     saveSettings();
     applyDocumentSettings();
+    pushSettingsToTwitchEmbed();
     updateLoop();
     const menu = document.getElementById(MENU_ID);
     const badge = document.getElementById(PANEL_ID);
